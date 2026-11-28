@@ -86,6 +86,23 @@ Configure the root `asl.exe` as the MCP host command with arguments
 updates within that installation; reconnect the host to use the new release.
 Packaging does not enable MCP or grant permission to query or transfer files.
 
+Windows clients do not need inbound access by default. Outbound relay and
+AutoNAT/DCUtR remain the preferred path. A local user may explicitly enable
+direct mode from the Nodes page or with:
+
+```powershell
+asl-core.exe --network direct on private,domain
+asl-core.exe --network direct status
+asl-core.exe --network direct off
+```
+
+Direct mode requests one UAC confirmation and creates only two inbound rules
+for the stable AppContainer identity and `asl-net.exe`: TCP 4001 and UDP 4002.
+It does not disable the firewall or open a broad ephemeral port range. A public
+cloud host may use `--network direct on public` after the provider security
+group is separately configured. See
+[`docs/firewall-networking.md`](../../docs/firewall-networking.md).
+
 For offline updates, close ASL first and run the updater in PowerShell 7.
 Pin an independently verified release key once with
 `.\Update-ASL.ps1 -PinReleaseKey '<32-byte public key file>'`.

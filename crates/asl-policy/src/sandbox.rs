@@ -84,6 +84,7 @@ pub struct SandboxLauncher {
     net: PathBuf,
     worker: PathBuf,
     extractor: PathBuf,
+    net_profile_name: Option<String>,
 }
 
 impl SandboxLauncher {
@@ -111,7 +112,20 @@ impl SandboxLauncher {
             net,
             worker,
             extractor,
+            net_profile_name: None,
         })
+    }
+
+    pub fn with_net_profile_name(mut self, name: String) -> Result<Self, AslError> {
+        if !(8..=64).contains(&name.len())
+            || !name
+                .bytes()
+                .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'-'))
+        {
+            return Err(AslError::SandboxUnavailable);
+        }
+        self.net_profile_name = Some(name);
+        Ok(self)
     }
 
     fn program(&self, role: SandboxRole) -> &Path {
@@ -141,6 +155,7 @@ impl SandboxLauncher {
             role,
             inherited_handles,
             limits,
+            self.net_profile_name.as_deref(),
         )
         .map(|inner| SandboxChild { inner })
     }
@@ -329,5 +344,27 @@ mod tests {
             let path = PathBuf::from(invalid);
             assert!(SandboxLauncher::new(path.clone(), path.clone(), path).is_err());
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stable_net_profile_name_is_validated() {
+        let launcher = SandboxLauncher::new(
+            PathBuf::from(r"C:\tools\asl-net.exe"),
+            PathBuf::from(r"C:\tools\asl-worker.exe"),
+            PathBuf::from(r"C:\tools\asl-extractor.exe"),
+        )
+        .unwrap();
+        assert!(
+            launcher
+                .clone()
+                .with_net_profile_name("asl.net.0123456789abcdef0123456789abcdef".to_owned())
+                .is_ok()
+        );
+        assert!(
+            launcher
+                .with_net_profile_name("../unsafe profile".to_owned())
+                .is_err()
+        );
     }
 }

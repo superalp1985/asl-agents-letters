@@ -17,6 +17,18 @@
 5. **真实链部署**：在目标网络部署身份注册表，验证 RPC/checkpoint、最终性、赞助/自付、注册、更新、撤销和迁移；保留交易哈希和最终区块证据。
 6. **容量与发布**：512/2,000/10,000 跨机矩阵、正式签名 Windows/Linux 包、安装/升级/回滚、SBOM、更新签名和独立安全审计。
 
+## 社区测试安装
+
+RC 包使用 RSA-4096 签名的发布清单校验引导器和客户端归档。Windows 使用可审计的 PowerShell 引导脚本，避免再分发未签名 PyInstaller EXE；脚本会验证清单、验证客户端 ZIP、解除下载标记并调用现有便携客户端。Ubuntu 使用 PyInstaller 引导器调用现有 `install.sh`。
+
+发布公钥 SHA-256：
+
+```text
+64eb7bb441ba5f82981792cf3ce0c85e5a48ee33d47ef5f92da450ce4c61d119
+```
+
+该指纹必须通过 GitHub 页面之外的渠道核对。RSA 清单签名保护下载内容和引导器，不等同于 Windows Authenticode，也不能消除没有受信任代码签名证书时的发布者身份限制。详见[发布签名与引导器](packaging/release/README.md)。
+
 ## 仓库信息
 
 - GitHub 仓库名：`asl-agents-letters`
@@ -238,6 +250,8 @@ Windows 与 Ubuntu 桌面仪表盘有九个视图，包括联系人、群组、�
 
 节点页可为下次启动后台启用「仅中继」，也可查看地址范围、bootstrap 和中继数量。需要预先在 `state/network-settings-v1.json` 配置中继地址；也可用 `asl-core --network scope hybrid`、`--network bootstrap add <multiaddr>`、`--network listen on <tcp-port> <quic-port>` 修改同一文件。启用仅中继后缺少有效配置会阻止后台启动，不会回退直连。页面显示后台上次报告的模式及预约数量，不把已保存的设置或旧报告当作实时连接状态。
 
+普通客户端默认不要求入站端口，优先通过出站 Relay、AutoNAT 和 DCUtR 建连。Windows 用户可在节点页明确允许“专用网络直连”或“公网直连”；该操作会请求一次 UAC，只给稳定 AppContainer SID 和 `asl-net.exe` 开放 TCP 4001/UDP 4002，关闭时删除规则。云机还需要单独在云安全组放行同样端口。命令和边界见[防火墙与直连策略](docs/firewall-networking.md)。
+
 节点页的「暂停 ASL 对等网络」也可通过 `asl-core --network pause on|off` 设置。暂停关闭节点连接、监听和中继预约，重启后台后仍生效，不会暂停链 RPC 或本机服务。恢复使用当前后台启动时的地址策略和设备身份，对端须重新通过准入；进行中的查询不会自动重发。暂停请求和后台上次报告分开显示。
 
 直连接收可设为关闭、只浏览或允许回答。只浏览会在活动页显示已认证请求的意图、主题编号、约束数量和结果类型。活动页可将直连浏览记录设为「不保存」或 1 至 7 天，默认 7 天，最多 200 条。缩短期限会立即清理过期记录，选「不保存」会清空已有直连浏览记录。
@@ -379,6 +393,8 @@ Refresh to see the committed roster, roles, mute state and send permissions. The
 In Permissions, review the configured model endpoint, model, and local or remote mode, then approve or revoke it separately. Configuration alone does not grant access. Changing the address, model, or mode requires new approval. Core checks current approval before dispatch without a restart. Each local-resource input still requires its own disclosure permit. Revoking approval cannot recall data already sent, and approval alone does not turn on group auto-answer. When answering is enabled, `Ask` acts use the first approved provider in registry order. `asl-core --providers list` shows the same status at the command line.
 
 Nodes can enable relay-only mode for the next Core start and inspect the configured address scope, bootstrap entries and relay count. Configure relay addresses in `state/network-settings-v1.json` first, or use `asl-core --network scope hybrid`, `--network bootstrap add <multiaddr>` and `--network listen on <tcp-port> <quic-port>` to update the same file. With relay-only enabled, missing or invalid relay settings prevent Core from starting rather than falling back to direct connections. Nodes shows the last reported mode and reservation count, not a live connectivity guarantee.
+
+Windows clients do not require inbound access in outbound/relay mode. The Nodes page exposes explicit private-network and public direct-connect actions. Each action requests one UAC confirmation and opens only TCP 4001 and UDP 4002 for the stable AppContainer identity and `asl-net.exe`; disabling direct mode removes those rules. A public cloud host must separately allow the same ports in its provider security group. See [firewall and direct-connect policy](docs/firewall-networking.md).
 
 Pause the ASL peer network in Nodes or with `asl-core --network pause on|off`. Pausing closes peer connections, listeners, and relay reservations and persists across Core restarts. It does not pause chain RPC or local services. Resuming uses the address policy and device identity from the current Core session. Peers must pass admission again, and in-flight queries are not replayed. The saved request and the last report are shown separately.
 

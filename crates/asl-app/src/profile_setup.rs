@@ -102,6 +102,14 @@ pub fn run(args: &[OsString]) -> Result<(), AslError> {
         return Err(AslError::SandboxUnavailable);
     }
 
+    let paths = AppPaths::open(&data_directory)?;
+    {
+        let owner = ProfileOwner::core(paths.dos_root()).map_err(|error| match error {
+            AslError::InvalidPolicyState => AslError::ProfileBusy,
+            other => other,
+        })?;
+        drop(owner);
+    }
     run_core(
         &core,
         &data_directory,

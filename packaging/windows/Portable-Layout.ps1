@@ -403,3 +403,187 @@ function Publish-PortableReleaseState {
         [IO.File]::Delete($pendingRollback)
     }
 }
+
+function Initialize-AslFirewallNative {
+    if ('AslFirewall.Native' -as [type]) {
+        return
+    }
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+namespace AslFirewall {
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct SID_AND_ATTRIBUTES {
+        internal IntPtr Sid;
+        internal uint Attributes;
+    }
+
+    internal static class Native {
+        [DllImport("userenv.dll", CharSet = CharSet.Unicode)]
+        internal static extern int CreateAppContainerProfile(
+            string name,
+            string displayName,
+            string description,
+            [In] SID_AND_ATTRIBUTES[] capabilities,
+            uint capabilityCount,
+            out IntPtr sid);
+
+        [DllImport("userenv.dll", CharSet = CharSet.Unicode)]
+        internal static extern int DeriveAppContainerSidFromAppContainerName(
+            string name,
+            out IntPtr sid);
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        internal static extern bool ConvertStringSidToSidW(string value, out IntPtr sid);
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        internal static extern bool ConvertSidToStringSidW(IntPtr sid, out IntPtr value);
+
+        [DllImport("advapi32.dll")]
+        internal static extern IntPtr FreeSid(IntPtr sid);
+
+        [DllImport("kernel32.dll")]
+        internal static extern IntPtr LocalFree(IntPtr value);
+    }
+
+    public static class Profile {
+        private const uint SE_GROUP_ENABLED = 0x4;
+        private const int ALREADY_EXISTS = unchecked((int)0x800700B7);
+
+        public static string Ensure(string name) {
+            if (string.IsNullOrWhiteSpace(name) || name.Length > 64) {
+                throw new ArgumentException("Invalid AppContainer profile name.");
+            }
+            SID_AND_ATTRIBUTES[] capabilities = new SID_AND_ATTRIBUTES[2];
+            IntPtr first = IntPtr.Zero;
+            IntPtr second = IntPtr.Zero;
+            IntPtr sid = IntPtr.Zero;
+            try {
+                if (!Native.ConvertStringSidToSidW("S-1-15-3-2", out first) ||
+                    !Native.ConvertStringSidToSidW("S-1-15-3-3", out second)) {
+                    throw new InvalidOperationException("Cannot create AppContainer capability SIDs.");
+                }
+                capabilities[0] = new SID_AND_ATTRIBUTES {
+                    Sid = first,
+                    Attributes = SE_GROUP_ENABLED
+                };
+                capabilities[1] = new SID_AND_ATTRIBUTES {
+                    Sid = second,
+                    Attributes = SE_GROUP_ENABLED
+                };
+                int result = Native.CreateAppContainerProfile(
+                    name, name, name, capabilities, (uint)capabilities.Length, out sid);
+                if (result == ALREADY_EXISTS) {
+                    result = Native.DeriveAppContainerSidFromAppContainerName(name, out sid);
+                }
+                if (result < 0) {
+                    Marshal.ThrowExceptionForHR(result);
+                }
+                IntPtr text;
+                if (!Native.ConvertSidToStringSidW(sid, out text)) {
+                    throw new InvalidOperationException(
+                        "Cannot format the AppContainer SID.",
+                        new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error()));
+                }
+                try {
+                    return Marshal.PtrToStringUni(text);
+                }
+                finally {
+                    Native.LocalFree(text);
+                }
+            }
+            finally {
+                if (sid != IntPtr.Zero) { Native.FreeSid(sid); }
+                if (first != IntPtr.Zero) { Native.LocalFree(first); }
+                if (second != IntPtr.Zero) { Native.LocalFree(second); }
+            }
+        }
+    }
+}
+'@
+}
+
+function Set-AslFirewallRule {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][ValidateSet('Status', 'Allow', 'Remove')][string]$Action,
+        [Parameter(Mandatory)][ValidatePattern('^asl\.net\.[0-9a-f]{32}$')][string]$ProfileName,
+        [Parameter(Mandatory)][string]$NetProgram,
+        [ValidateSet('Domain', 'Private', 'Public')]
+        [string[]]$NetworkProfiles = @('Domain', 'Private')
+    )
+
+    $tcpPort = 4001
+    $quicPort = 4002
+    $prefix = "ASL-$ProfileName-"
+    $tcpName = "$prefix-TCP"
+    $udpName = "$prefix-UDP"
+    $program = (Resolve-Path -LiteralPath $NetProgram -ErrorAction Stop).Path
+    if ([IO.Path]::GetFileName($program) -ne 'asl-net.exe') {
+        throw 'Firewall program must be asl-net.exe.'
+    }
+
+    $existing = @(Get-NetFirewallRule -PolicyStore PersistentStore -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -eq $tcpName -or $_.Name -eq $udpName })
+    if ($Action -eq 'Status') {
+        $rules = foreach ($rule in $existing) {
+            $ports = $rule | Get-NetFirewallPortFilter
+            $application = $rule | Get-NetFirewallApplicationFilter
+            [ordered]@{
+                name = $rule.Name
+                enabled = $rule.Enabled.ToString()
+                direction = $rule.Direction.ToString()
+                action = $rule.Action.ToString()
+                profiles = $rule.Profile.ToString()
+                protocol = $ports.Protocol.ToString()
+                local_port = $ports.LocalPort
+                program = $application.Program
+                package = $application.Package
+            }
+        }
+        [ordered]@{
+            profile_name = $ProfileName
+            expected_ports = @($tcpPort, $quicPort)
+            rules = @($rules)
+        } | ConvertTo-Json -Depth 8 -Compress
+        return
+    }
+
+    foreach ($rule in $existing) {
+        $rule | Remove-NetFirewallRule -ErrorAction Stop
+    }
+    if ($Action -eq 'Remove') {
+        [ordered]@{ profile_name = $ProfileName; removed = $true } |
+            ConvertTo-Json -Compress
+        return
+    }
+
+    Initialize-AslFirewallNative
+    $packageSid = [AslFirewall.Profile]::Ensure($ProfileName)
+    $common = @{
+        PolicyStore = 'PersistentStore'
+        Direction = 'Inbound'
+        Action = 'Allow'
+        Program = $program
+        Package = $packageSid
+        Protocol = 'TCP'
+        LocalPort = $tcpPort
+        Profile = $NetworkProfiles
+        EdgeTraversalPolicy = 'Block'
+        LocalAddress = 'Any'
+        RemoteAddress = 'Any'
+    }
+    $tcp = New-NetFirewallRule @common -Name $tcpName -DisplayName $tcpName -ErrorAction Stop
+    $common.Protocol = 'UDP'
+    $common.LocalPort = $quicPort
+    $udp = New-NetFirewallRule @common -Name $udpName -DisplayName $udpName -ErrorAction Stop
+    [ordered]@{
+        profile_name = $ProfileName
+        package = $packageSid
+        profiles = $NetworkProfiles
+        tcp_port = $tcpPort
+        quic_port = $quicPort
+        rules = @($tcp.Name, $udp.Name)
+    } | ConvertTo-Json -Depth 8 -Compress
+}
