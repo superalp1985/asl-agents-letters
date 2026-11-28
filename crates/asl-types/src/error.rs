@@ -21,6 +21,7 @@ pub enum AslError {
     GrantRevoked,
     NotFound,
     InvalidPolicyState,
+    ProfileBusy,
     PolicyVersionConflict,
     SandboxUnavailable,
     SandboxSetupFailed { stage: &'static str, code: i32 },
@@ -52,6 +53,7 @@ impl fmt::Display for AslError {
             Self::GrantRevoked => formatter.write_str("grant has been revoked"),
             Self::NotFound => formatter.write_str("resource not found"),
             Self::InvalidPolicyState => formatter.write_str("policy state is invalid"),
+            Self::ProfileBusy => formatter.write_str("ASL profile is in use by a running Core"),
             Self::PolicyVersionConflict => formatter.write_str("policy version conflict"),
             Self::SandboxUnavailable => {
                 formatter.write_str("required process sandbox is unavailable")
@@ -84,6 +86,7 @@ impl std::error::Error for AslError {
             | Self::GrantRevoked
             | Self::NotFound
             | Self::InvalidPolicyState
+            | Self::ProfileBusy
             | Self::PolicyVersionConflict
             | Self::SandboxUnavailable => None,
             Self::SandboxSetupFailed { .. } => None,
