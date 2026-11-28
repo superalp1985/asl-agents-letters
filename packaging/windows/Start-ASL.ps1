@@ -17,25 +17,27 @@ $core = Join-Path $release 'asl-core.exe'
 $viewer = Join-Path $release 'asl-ui.exe'
 $runtime = Join-Path $release 'vcruntime140.dll'
 
-# Windows PowerShell 5.1 can expose case-variant environment names even though
-# Start-Process requires a case-insensitive unique environment.
-$environmentGroups = @(Get-ChildItem Env: |
-    Group-Object { $_.Name.ToUpperInvariant() } |
-    Where-Object Count -gt 1)
-foreach ($group in $environmentGroups) {
-    $preferred = @($group.Group |
-        Sort-Object { if ($_.Name -ceq $_.Name.ToUpperInvariant()) { 0 } else { 1 } } |
-        Select-Object -First 1)
-    $value = [string]$preferred.Value
-    for ($pass = 0; $pass -lt 4; $pass++) {
-        $current = @(Get-ChildItem Env: |
-            Where-Object { $_.Name -ieq $group.Name })
-        if ($current.Count -eq 0) { break }
-        foreach ($item in $current) {
-            Remove-Item -LiteralPath ("Env:" + $item.Name) -Force -ErrorAction SilentlyContinue
+# Windows PowerShell 5.1 can receive case-variant proxy names in the raw
+# process environment. Do not enumerate Env:, because that provider itself
+# throws when the raw block contains duplicate case variants.
+$proxyNames = @('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY')
+$proxyValues = @{}
+foreach ($name in $proxyNames) {
+    try {
+        $value = [Environment]::GetEnvironmentVariable($name, 'Process')
+        if ($null -ne $value) {
+            $proxyValues[$name] = [string]$value
         }
     }
-    [Environment]::SetEnvironmentVariable($group.Name, $value, 'Process')
+    catch {
+    }
+}
+foreach ($name in $proxyNames) {
+    [Environment]::SetEnvironmentVariable($name, $null, 'Process')
+    [Environment]::SetEnvironmentVariable($name.ToLowerInvariant(), $null, 'Process')
+}
+foreach ($name in $proxyValues.Keys) {
+    [Environment]::SetEnvironmentVariable($name, $proxyValues[$name], 'Process')
 }
 
 if (-not $ViewerOnly) { Assert-PortablePath $core }

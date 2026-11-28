@@ -9,6 +9,15 @@ use std::{
 };
 
 #[test]
+fn launcher_does_not_enumerate_the_environment_provider_for_proxy_cleanup() {
+    let packaging = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/windows");
+    let launcher = fs::read_to_string(packaging.join("Start-ASL.ps1")).unwrap();
+    assert!(!launcher.contains("Get-ChildItem Env:"));
+    assert!(launcher.contains("[Environment]::GetEnvironmentVariable"));
+    assert!(launcher.contains("[Environment]::SetEnvironmentVariable"));
+}
+
+#[test]
 #[ignore = "requires PowerShell 7 and rustc on PATH"]
 fn viewer_only_opens_the_active_release_without_starting_core() {
     let fixture = tempfile::tempdir().unwrap();
