@@ -12,6 +12,8 @@ mod checkpoint_control;
 mod contact_invite_control;
 #[path = "asl-core/download_control.rs"]
 mod download_control;
+#[path = "asl-core/firewall_control.rs"]
+mod firewall_control;
 #[path = "asl-core/group_admin.rs"]
 mod group_admin;
 #[path = "asl-core/group_control.rs"]
@@ -107,6 +109,9 @@ fn main() {
         }
         [flag, key, mode] if flag == "--network" && key == "pause" => {
             network_control::set_pause(mode)
+        }
+        [flag, key, mode, profiles @ ..] if flag == "--network" && key == "direct" => {
+            firewall_control::set_direct(mode, profiles)
         }
         [flag, args @ ..] if flag == "--network" => network_control::configure(args),
         [flag, field, value] if flag == "--group-inbound" => {

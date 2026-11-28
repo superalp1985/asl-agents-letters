@@ -220,6 +220,68 @@ pub(super) fn show(
                 ui.add_sized([70.0, 26.0], TextEdit::singleline(&mut ports.1));
             });
             ui.ctx().data_mut(|data| data.insert_temp(port_id, ports));
+            #[cfg(windows)]
+            {
+                let direct = c.listen_on_interfaces
+                    && c.tcp_port == asl_app::sandbox_profile::DIRECT_TCP_PORT
+                    && c.quic_port == asl_app::sandbox_profile::DIRECT_QUIC_PORT;
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    if direct {
+                        if ui
+                            .add_enabled(
+                                enabled && action.is_none() && !fixed && !data.force_relay_only,
+                                Button::new(label(language, "关闭直连", "Disable direct access")),
+                            )
+                            .clicked()
+                        {
+                            *action =
+                                Some(LocalAction::new("network", ["direct".into(), "off".into()]));
+                        }
+                    } else {
+                        if ui
+                            .add_enabled(
+                                enabled && action.is_none() && !fixed && !data.force_relay_only,
+                                Button::new(label(
+                                    language,
+                                    "允许专用网络直连",
+                                    "Allow private-network direct access",
+                                )),
+                            )
+                            .clicked()
+                        {
+                            *action = Some(LocalAction::new(
+                                "network",
+                                ["direct".into(), "on".into(), "private,domain".into()],
+                            ));
+                        }
+                        if ui
+                            .add_enabled(
+                                enabled && action.is_none() && !fixed && !data.force_relay_only,
+                                Button::new(label(
+                                    language,
+                                    "允许公网直连",
+                                    "Allow public-network direct access",
+                                )),
+                            )
+                            .clicked()
+                        {
+                            *action = Some(LocalAction::new(
+                                "network",
+                                ["direct".into(), "on".into(), "public".into()],
+                            ));
+                        }
+                    }
+                });
+                ui.colored_label(
+                    WARNING,
+                    label(
+                        language,
+                        "直连会请求一次管理员确认，只放行 asl-net.exe 的 TCP 4001 和 UDP 4002；需要重启后台。",
+                        "Direct access requests one administrator confirmation for asl-net.exe TCP 4001 and UDP 4002 only; restart Core afterward.",
+                    ),
+                );
+            }
         }
         let mut groups = c.loopback_groups;
         if ui

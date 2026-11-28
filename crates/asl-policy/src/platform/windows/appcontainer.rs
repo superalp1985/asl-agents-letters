@@ -9,14 +9,16 @@ use std::time::Duration;
 
 use asl_types::error::AslError;
 use windows::Win32::Foundation::{
-    DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS,
-    SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_ALREADY_EXISTS, HANDLE, HANDLE_FLAG_INHERIT,
+    HANDLE_FLAGS, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 #[cfg(feature = "appcontainer-loopback-fixture")]
 use windows::Win32::Foundation::{HLOCAL, LocalFree};
 #[cfg(feature = "appcontainer-loopback-fixture")]
 use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
-use windows::Win32::Security::Isolation::{CreateAppContainerProfile, DeleteAppContainerProfile};
+use windows::Win32::Security::Isolation::{
+    CreateAppContainerProfile, DeleteAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
+};
 use windows::Win32::Security::{
     CreateWellKnownSid, EqualSid, FreeSid, GetTokenInformation, PSID, SECURITY_CAPABILITIES,
     SID_AND_ATTRIBUTES, TOKEN_APPCONTAINER_INFORMATION, TOKEN_GROUPS, TOKEN_QUERY,
@@ -131,26 +133,41 @@ struct Profile {
     name: HSTRING,
     sid: PSID,
     present: bool,
+    persistent: bool,
     #[cfg(feature = "appcontainer-loopback-fixture")]
     loopback_fixture: Option<LoopbackFixture>,
 }
 
 impl Profile {
-    fn create(_role: SandboxRole, capabilities: &[SID_AND_ATTRIBUTES]) -> Result<Self, AslError> {
-        let name_text = format!("asl.{}", rand::random::<u128>());
+    fn create(
+        role: SandboxRole,
+        capabilities: &[SID_AND_ATTRIBUTES],
+        stable_name: Option<&str>,
+    ) -> Result<Self, AslError> {
+        let persistent = role == SandboxRole::Net && stable_name.is_some();
+        let name_text = stable_name
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("asl.{}", rand::random::<u128>()));
         let name = HSTRING::from(&name_text);
         let requested = (!capabilities.is_empty()).then_some(capabilities);
-        let sid = unsafe { CreateAppContainerProfile(&name, &name, &name, requested) }
-            .map_err(|error| setup_error("create_appcontainer", error))?;
+        let sid = match unsafe { CreateAppContainerProfile(&name, &name, &name, requested) } {
+            Ok(sid) => sid,
+            Err(error) if persistent && error.code() == ERROR_ALREADY_EXISTS.to_hresult() => {
+                unsafe { DeriveAppContainerSidFromAppContainerName(&name) }
+                    .map_err(|error| setup_error("derive_appcontainer", error))?
+            }
+            Err(error) => return Err(setup_error("create_appcontainer", error)),
+        };
         let profile = Self {
             name,
             sid,
             present: true,
+            persistent,
             #[cfg(feature = "appcontainer-loopback-fixture")]
             loopback_fixture: None,
         };
         #[cfg(feature = "appcontainer-loopback-fixture")]
-        if _role == SandboxRole::Net
+        if role == SandboxRole::Net
             && std::env::var_os("ASL_APPCONTAINER_LOOPBACK_FIXTURE").as_deref()
                 == Some(std::ffi::OsStr::new("1"))
         {
@@ -168,11 +185,13 @@ impl Profile {
             .take()
             .map(LoopbackFixture::remove)
             .transpose();
-        if self.present {
+        if self.present && !self.persistent {
             let result = unsafe { DeleteAppContainerProfile(&self.name) }
                 .map_err(|_| AslError::SandboxUnavailable);
             self.present = false;
             result?;
+        } else if self.persistent {
+            self.present = false;
         }
         #[cfg(feature = "appcontainer-loopback-fixture")]
         loopback_result?;
@@ -279,6 +298,7 @@ pub(crate) fn spawn(
     role: SandboxRole,
     pipes: InheritedPipes,
     limits: SandboxLimits,
+    net_profile_name: Option<&str>,
 ) -> Result<Child, AslError> {
     let pin = pin_executable(program).map_err(|_| AslError::SandboxUnavailable)?;
     let job = Arc::new(Job::create(
@@ -303,7 +323,7 @@ pub(crate) fn spawn(
         })
         .collect();
     // Register the same role capabilities that we put in the process token.
-    let profile = Profile::create(role, &capabilities)?;
+    let profile = Profile::create(role, &capabilities, net_profile_name)?;
     let grant = ExecutableGrant::new(pin, profile.sid)?;
     let security = SECURITY_CAPABILITIES {
         AppContainerSid: profile.sid,

@@ -136,7 +136,8 @@ impl Supervisor {
             packaged_binary(&directory, "asl-net"),
             packaged_binary(&directory, "asl-worker"),
             packaged_binary(&directory, "asl-extractor"),
-        )?;
+        )?
+        .with_net_profile_name(crate::sandbox_profile::net_profile_name(paths.dos_root()))?;
         Self::start_with_launcher(paths, launcher)
     }
 

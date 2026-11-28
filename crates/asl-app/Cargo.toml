@@ -31,6 +31,7 @@ serde.workspace = true
 serde_json.workspace = true
 bs58.workspace = true
 cbor2.workspace = true
+base64 = "=0.22.1"
 blake3.workspace = true
 image.workspace = true
 alloy-rpc-types-eth.workspace = true

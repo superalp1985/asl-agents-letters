@@ -1018,6 +1018,7 @@ dependencies = [
  "asl-store",
  "asl-transfer",
  "asl-types",
+ "base64 0.22.1",
  "blake3",
  "bs58",
  "cbor2",

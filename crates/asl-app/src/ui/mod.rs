@@ -295,6 +295,11 @@ impl Viewer {
             ),
             "checkpoint" => label(language, "检查点请求已更新", "Checkpoint request updated"),
             "profile" => label(language, "资料授权已更新", "Profile access updated"),
+            "network" if action.args.first().is_some_and(|value| value == "direct") => label(
+                language,
+                "防火墙直连权限已更新，重启后台后生效",
+                "Firewall direct-access policy updated; restart Core to apply",
+            ),
             "network" => label(
                 language,
                 "已保存，待后台重新启动",
