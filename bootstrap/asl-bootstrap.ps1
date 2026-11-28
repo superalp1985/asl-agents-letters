@@ -1,7 +1,7 @@
 #requires -Version 5.1
 [CmdletBinding()]
 param(
-    [string]$Tag = 'v1.0.0-rc.4',
+    [string]$Tag = 'v1.0.0-rc.5',
     [string]$ReleaseUrl,
     [string]$InstallRoot,
     [string]$DataDirectory,
@@ -122,12 +122,11 @@ function Read-SignedManifest {
 
         $modulus = Decode-Base64Url $ReleasePublicKey.modulus
         $exponent = Decode-Base64Url $ReleasePublicKey.exponent
-        $rsa = [Security.Cryptography.RSA]::Create()
+        $rsa = [Security.Cryptography.RSACryptoServiceProvider]::new(4096)
         try {
             $parameters = [Security.Cryptography.RSAParameters]::new()
             $parameters.Modulus = $modulus
             $parameters.Exponent = $exponent
-            $rsa.KeySize = 4096
             $rsa.ImportParameters($parameters)
             if ($rsa.KeySize -lt 3072 -or $signature.Length -ne ($rsa.KeySize / 8)) {
                 Fail 'Release public key or signature size is invalid.'
