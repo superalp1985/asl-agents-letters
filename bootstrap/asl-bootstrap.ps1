@@ -178,13 +178,16 @@ function Select-Asset($Document, [string]$Kind) {
 }
 
 function Verify-Asset([string]$Path, $Asset) {
+    $assetSize = [long]0
     if ($Asset.name -notmatch '^[A-Za-z0-9][A-Za-z0-9._+-]{0,254}$' -or
         $Asset.sha256 -notmatch '^[0-9a-f]{64}$' -or
-        $Asset.size -isnot [long] -or $Asset.size -le 0 -or $Asset.size -gt $MaxAssetBytes) {
+        -not [long]::TryParse([string]$Asset.size, [ref]$assetSize) -or
+        $assetSize -le 0 -or
+        $assetSize -gt $MaxAssetBytes) {
         Fail 'Signed asset metadata is invalid.'
     }
     $item = Get-Item -LiteralPath $Path -Force
-    if ($item.PSIsContainer -or $item.Length -ne $Asset.size) {
+    if ($item.PSIsContainer -or $item.Length -ne $assetSize) {
         Fail "Asset size mismatch: $($Asset.name)"
     }
     if ((Get-Sha256 $Path) -ne $Asset.sha256) {
