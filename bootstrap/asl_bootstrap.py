@@ -25,6 +25,7 @@ from release_tools.manifest import (  # noqa: E402
     verify_manifest,
 )
 from release_tools.release_key import PUBLIC_KEY  # noqa: E402
+from bootstrap.client_bundle import BundleError, verify_client_bundle  # noqa: E402
 
 DEFAULT_TAG = "v1.0.0-rc.7"
 REPOSITORY_RELEASE_URL = (
@@ -356,11 +357,112 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--no-launch", action="store_true")
     parser.add_argument("--skip-system-dependencies", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--client-bundle", type=Path)
+    parser.add_argument("--client-bundle-url")
+    parser.add_argument("--client-release-public-key", type=Path)
     return parser.parse_args()
+
+
+def select_client_bundle_source(
+    args: argparse.Namespace,
+    embedded_bundle: Path | None = None,
+) -> tuple[Path | None, str | None]:
+    if args.client_bundle is not None and args.client_bundle_url:
+        raise BootstrapError("provide exactly one of --client-bundle or --client-bundle-url")
+    if args.client_bundle is not None:
+        return args.client_bundle, None
+    if args.client_bundle_url:
+        return None, args.client_bundle_url
+    if embedded_bundle is None:
+        bundle_root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+        embedded_bundle = bundle_root / "client-install-bundle.zip"
+    if embedded_bundle.is_file() and not embedded_bundle.is_symlink():
+        return embedded_bundle, None
+    return None, None
+
+
+def load_client_release_key(args: argparse.Namespace) -> bytes:
+    if args.client_release_public_key is not None:
+        key_path = args.client_release_public_key
+    else:
+        bundle_root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+        key_path = bundle_root / "asl-client-release-key.ed25519"
+    if key_path.is_symlink() or not key_path.is_file():
+        raise BootstrapError("the pinned client release public key is missing or unsafe")
+    raw_key = key_path.read_bytes()
+    if len(raw_key) != 32:
+        raise BootstrapError("the pinned client release public key must be 32 raw bytes")
+    return raw_key
+
+
+def install_client_bundle(args: argparse.Namespace) -> int:
+    embedded_bundle = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) / (
+        "client-install-bundle.zip"
+    )
+    bundle_path, bundle_url = select_client_bundle_source(args, embedded_bundle)
+    if bool(bundle_path) == bool(bundle_url):
+        raise BootstrapError("no signed client bundle is available")
+    os_name, arch = target_platform()
+    install_root = (args.install_root or default_install_root(os_name)).resolve()
+    data_home = (args.asl_home or default_data_home(os_name)).resolve()
+    raw_public_key = load_client_release_key(args)
+    with tempfile.TemporaryDirectory(prefix="asl-client-bootstrap-") as raw:
+        temporary = Path(raw)
+        if bundle_url:
+            parsed = urllib.parse.urlparse(bundle_url)
+            if parsed.scheme != "https" or not parsed.netloc:
+                raise BootstrapError("client bundle URL must use HTTPS")
+            bundle_path = temporary / "client-install-bundle.zip"
+            download(bundle_url, bundle_path, maximum=MAX_ASSET_BYTES)
+        assert bundle_path is not None
+        bundle_root = temporary / "bundle"
+        bundle_root.mkdir()
+        extract_zip(bundle_path, bundle_root)
+        verified = verify_client_bundle(bundle_root, os_name, arch, raw_public_key)
+        document = {
+            "version": verified.version,
+            "assets": [
+                {
+                    "os": os_name,
+                    "arch": arch,
+                    "distribution": "windows" if os_name == "windows" else "ubuntu",
+                    "kind": "client",
+                    "name": verified.path.name,
+                    "sha256": verified.sha256,
+                    "size": verified.path.stat().st_size,
+                }
+            ],
+        }
+        if os_name == "windows":
+            installed = install_windows(
+                verified.path,
+                document,
+                install_root=install_root,
+                data_home=data_home,
+                launch=not args.no_launch,
+            )
+        else:
+            installed = install_linux(
+                verified.path,
+                document,
+                install_root=install_root,
+                data_home=data_home,
+                launch=not args.no_launch,
+                system_dependencies=not args.skip_system_dependencies,
+            )
+        print(f"Verified and installed ASL {verified.version} at {installed}")
+        print(f"Client signing-key SHA-256: {hashlib.sha256(raw_public_key).hexdigest()}")
+    return 0
 
 
 def main() -> int:
     args = parse_args()
+    embedded_bundle = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) / (
+        "client-install-bundle.zip"
+    )
+    bundle_path, bundle_url = select_client_bundle_source(args, embedded_bundle)
+    if bundle_path is not None or bundle_url:
+        return install_client_bundle(args)
     public_key = load_public_key(PUBLIC_KEY)
     os_name, arch = target_platform()
     install_root = (args.install_root or default_install_root(os_name)).resolve()
@@ -402,6 +504,6 @@ def main() -> int:
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except (BootstrapError, ReleaseError, OSError, subprocess.CalledProcessError) as error:
+    except (BootstrapError, BundleError, ReleaseError, OSError, subprocess.CalledProcessError) as error:
         print(f"error: {error}", file=sys.stderr)
         sys.exit(1)

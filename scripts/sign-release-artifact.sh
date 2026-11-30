@@ -43,7 +43,7 @@ if [[ ! "$stem" =~ ^[A-Za-z0-9._+-]+$ ]]; then
   printf 'Artifact filename contains unsupported characters.\n' >&2
   exit 1
 fi
-for suffix in sig release-key.pem release-key.ed25519 sha256; do
+for suffix in sig release-key.pem release-key.ed25519 sha256 manifest.json; do
   if [[ -e "$output_dir/$stem.$suffix" ]]; then
     printf 'Refusing to overwrite existing release output: %s\n' "$output_dir/$stem.$suffix" >&2
     exit 1
@@ -60,14 +60,27 @@ finish_signing() {
       "$output_dir/$stem.sig" \
       "$output_dir/$stem.release-key.pem" \
       "$output_dir/$stem.release-key.ed25519" \
-      "$output_dir/$stem.sha256"
+      "$output_dir/$stem.sha256" \
+      "$output_dir/$stem.manifest.json"
   fi
   exit "$status"
 }
 trap finish_signing EXIT
 
-printf '%s\0' "$domain" > "$temporary/message.bin"
-cat -- "$artifact" >> "$temporary/message.bin"
+if [[ "$domain" == "ASL-LINUX-CLIENT-RELEASE-v1" ]]; then
+  PYTHONPATH="$repo${PYTHONPATH:+:$PYTHONPATH}" python3 -c '
+from pathlib import Path
+import sys
+from release_tools.client_artifact import build_manifest, canonical_manifest
+sys.stdout.buffer.write(canonical_manifest(build_manifest(Path(sys.argv[1]))))
+' "$artifact" > "$temporary/manifest.json"
+  printf '%s\0' "$domain" > "$temporary/message.bin"
+  cat -- "$temporary/manifest.json" >> "$temporary/message.bin"
+  cp -- "$temporary/manifest.json" "$output_dir/$stem.manifest.json"
+else
+  printf '%s\0' "$domain" > "$temporary/message.bin"
+  cat -- "$artifact" >> "$temporary/message.bin"
+fi
 
 openssl pkeyutl \
   -sign \

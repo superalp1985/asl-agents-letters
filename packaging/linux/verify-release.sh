@@ -89,7 +89,21 @@ fi
 temporary="$(mktemp -d)"
 trap 'rm -rf "$temporary"' EXIT
 printf '%s\0' "$domain" > "$temporary/message.bin"
-cat -- "$artifact" >> "$temporary/message.bin"
+if [[ "$domain" == "ASL-LINUX-CLIENT-RELEASE-v1" ]]; then
+  manifest="${artifact}.manifest.json"
+  [[ -f "$manifest" && ! -L "$manifest" ]] \
+    || { printf 'Missing or unsafe client release manifest: %s\n' "$manifest" >&2; exit 1; }
+  repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+  PYTHONPATH="$repo${PYTHONPATH:+:$PYTHONPATH}" python3 -c '
+from pathlib import Path
+import sys
+from release_tools.client_artifact import verify_manifest_file
+verify_manifest_file(Path(sys.argv[1]), Path(sys.argv[2]))
+' "$artifact" "$manifest"
+  cat -- "$manifest" >> "$temporary/message.bin"
+else
+  cat -- "$artifact" >> "$temporary/message.bin"
+fi
 openssl pkeyutl \
   -verify \
   -pubin \

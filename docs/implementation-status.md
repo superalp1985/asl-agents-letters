@@ -1,13 +1,12 @@
-# ASL 实现状态（2026-11-28，1.0 代码收尾）
+# ASL 实现状态（2026-11-30，公网发布前）
 
 本表区分仓库代码、自动化验收和外部真人/真实网络验收。代码完成不等于正式发布完成。
 
 ## 当前结论
 
-- 1.0 范围内的代码实现已收口。ASL/1.4 跨 shard 转发、v50 加密 owner-relay/owner-reply、联系人签名 provenance、自动多设备加密策略同步、当前群主 Remove Commit、实时网络快照、可解释语义排序、6/12 位一次性 PAKE、文档抽取、复合预算、迁移和发布基础设施均已接线。
-- workspace 共 1,026 项测试：**1,013 通过、0 失败、13 项按环境要求忽略**。
-- desktop-ui 库共 331 项：**326 通过、0 失败、5 忽略**。
-- 工作区严格 Clippy、格式、v50 幂等迁移、schema vectors、CDDL 和 release build 在收尾轮统一执行。
+- 核心通信、群组、文件与授权代码已实现；但 1.0 尚未达到开箱公网通信的发布条件。真实 relay/storage 节点、链注册表部署与 RPC 尚缺，不能把本机自动化通过描述成公网 A2A 可用。
+- 上次记录的全量基线为 workspace 1,026 项测试（1,013 通过、0 失败、13 忽略），desktop-ui 库 331 项（326 通过、0 失败、5 忽略）；这些不是本轮改动后的全量结果。
+- workspace 严格 Clippy、v51 幂等迁移、完整 schema vectors、CDDL 和本轮 release build 未在本轮执行。
 - 1.0.0 Windows 离线测试包：`E:\ASL\dist\ASL-Windows-x64-Test-2026-11-28-v1.0.0.zip`，81,987,474 字节，SHA-256 `7F1B265B7F66637CE6C5DEB92D38231917BA7C9078716F73D1C5BCFF0723659E`。这是未签名 debug/test 包，不是生产签名发行包。
 - 尚未执行、且必须由真人或真实外部环境完成的验收，单独列在 [1.0 真人验收清单](14-human-acceptance.md) 和下方“待外部环境或验收”。未完成这些项目前，不把 Windows 测试包称为正式发布版。
 
@@ -18,6 +17,36 @@
 - 群主转移后，同步和成员移除以当前策略 owner 的 MLS leaf 为准；具备 `manage-members` 的管理员请求由当前 owner 复核执行。
 - GUI 节点页展示入口可达性、路由构成和报告新鲜度，不再把旧快照伪装成实时探测；语义历史排序返回词覆盖、词权重、稳定分页和游标。
 - PAKE 第一份有效 Start 会持久占用唯一尝试名额；猜错、丢包或重启都不能重复尝试同一短码。
+
+## 2026-11-29 网络首启切片
+
+- 本机 peer 网络默认配置改为 Hybrid + 4001/TCP + 4002/QUIC，仍默认 `auto_connect_authorized=false`；Core 未获授权时 Net 不启动。首次摘要明确给出“保持断开”与“允许自动发现和连接”两个选择。授权不创建好友、群成员、浏览/回答或文件权限。
+- 默认 Hybrid listener 仅绑定私网/链路本地接口，mDNS 只用于同一二层 LAN；跨路由与公网仍依赖签名 bootstrap、已部署 relay 和 AutoNAT/DCUtR，不要求公网入站端口、云安全组或用户填写 IP。
+- Windows 一次 UAC 为指定 `asl-net.exe`/AppContainer SID 增加私网来源 TCP/QUIC/mDNS 规则；Ubuntu 仅在 UFW 已启用时添加来源限制规则，不启动未启用的防火墙。撤销授权先暂停 Net，再移除规则。
+- 节点页按 PeerId 提供“断开并停止重连/允许重连”。状态本机持久化，Net 同时阻止入站、mDNS、direct 和 relay 拨号；显式恢复仅恢复本机连接，不撤销对端联系人、群成员或资源权限。
+- 本机验证：Windows `asl-app` desktop-ui 库 334 通过、5 忽略；13 项网络设置、Core IPC round-trip、首启未授权门控、CLI PeerId 名单集成、4 项 egui startup 测试通过；`asl-net` 51 项通过，包含双节点主动断开与 mDNS 阻止/显式重连。Windows `asl-app`/`asl-net` 全目标严格 Clippy、Ubuntu WSL Linux desktop 全目标编译和严格 Clippy、Python seed/archive 6 项及 PowerShell firewall helper 语法通过。Windows PowerShell 5.1 UAC、防火墙实际生效、AppContainer 多播和 Ubuntu polkit/UFW 尚未由真人验收。
+- `asl-net` 首次合跑发现 4 个本机 DHT 写入 fixture 的接收端依赖隐式 Server 模式；当前生产逻辑已改为 AutoNAT Auto 模式，私网 fixture 未经 reachability 证明应为 Client。测试夹具现在仅显式将目标节点设为 Server；没有放宽生产 Kademlia 模式。其后 `cargo test -p asl-net --lib --locked --offline -- --test-threads=1` 51 项全通过。
+- libp2p Kademlia 恢复默认 Auto 模式：未确认外部可达地址时以 Client 工作。AutoNAT Public 结果经本机地址策略复核后交给 Swarm 确认为外部地址，Kad 才切 Server；状态变为 Private/Unknown 时撤销地址并回到 Client。保留地址或不符合 scope 的地址不发布。
+- Windows/Linux 包可携带签名 seed、公钥 pin、首启网络设置、链身份信任配置及注册提交策略；干净树正式打包缺少任一组配置时拒绝出包，debug/test 包可省略。
+- `asl setup` 和 Core 首启仅为缺少的本地配置导入包内配置；签名 seed 后续只接受签名有效且时间戳较新的包配置。用户已有网络和链配置不被覆盖，也不自动代替用户批准注册交易。
+- 旧 profile 兼容：已有 `network-settings-v1.json` 但缺发行版 seed trust pin 时，Core、setup 与网络恢复只补入包内 Ed25519 公钥和 network ID，并持久化迁移；监听范围、端口、relay/bootstrap 及已有自定义 pin 均保留。14 项网络设置、10 项 setup 集成与首次授权门控用例通过，严格 Clippy、格式和差异检查通过。此迁移只让客户端能验证发行版签名 seed，不代表公网 seed/relay 已部署或公网发现已验收。
+- seed 集要求至少两个独立 operator、bootstrap 节点及两个独立运营的 relay 节点；Rust 运行时、签名工具和发行包校验共同约束角色和数量。
+- Windows 布局升至 v5，Linux client archive 升至格式 v2。旧 RC 包的严格成员校验器不接受新增资产，首次切换需重装新版并沿用原 profile；profile schema/Agent 身份格式未变。后续同格式升级继续使用现有原子更新流程。
+- 之前网络首启切片的定向验证：Rust 网络设置、首启导入/刷新且保留用户链配置、Kademlia/AutoNAT 地址增删与 Server/Client 切换，以及 Python seed/archive 校验通过；Windows PowerShell 7 更新端到端用例按设计 ignored。上述检查不等同于当前 2026-11-29 局域网/授权切片的真实设备验收。本轮未构建正式包，未使用生产密钥或真实公网地址。
+- 仍未完成：真实 seed/relay 部署与可达性、链注册表部署、正式 RPC/checkpoint 与赞助通道、跨公网双机通信/搜索/群聊/传输。因此本仓库当前仍没有可让用户安装后直接公网搜索配对的已部署服务。
+
+## 2026-11-30 部署与存储闭环补充
+
+- 公网发现代码闭环：客户端 seed 拨号登记 Kademlia 路由；仅接受支持 `/asl/kad/1.0.0` 的 Identify 对等节点，并把 peer-bound、符合当前公网策略的监听地址加入 Kademlia；`asl-infra` 同时提供 Relay v2、Kademlia Server 和 Identify。签名 seed 新增 `storage` 角色，正式 seed 至少包含两个独立 storage 节点；跨公网服务地址、节点运营和可达性仍需要实际部署。
+- 链身份与客户端一键配置：新增 Mainnet/Sepolia 版本化 profile 与通用 `scripts/chain_config.py`。profile 选择 chain ID、genesis、fork schedule、RPC/Beacon 默认 quorum；生成器校验多端点、拒绝未 profile 的 active fork，并从所有 Beacon API 确认同一较旧 finalized checkpoint。`deploy-and-compose-chain-identity.ps1` 按 profile 预检 RPC，部署 registry，等待 receipt block 在各 execution RPC finalized/canonical，核对 finalized runtime code hash，生成 onboarding 与客户端配置；超时会保留交易记录供 `-ResumeFrom` 续跑。`deploy-asl-network.ps1` 将 Ubuntu `asl-infra` 安装、PeerId 收集、节点间 TCP 探测、seed 生成/签名、链身份部署，以及含相同网络资产的 Windows ZIP、Ubuntu tar.gz/.deb 构建串成单一入口；生成 `client-packages.json` 登记产物与配置 SHA-256。该入口预检本机/WSL 打包工具链并要求干净源码树，Ubuntu 可传入依赖闭包目录以随包分发。上述为代码实现，不代表真实节点、账户、资金、交易或公网通信已经发生。
+- 自包含 Bootstrap：统一部署在客户端包完成 Ed25519 签名后，按平台裁出 Windows ZIP 或 Ubuntu tar.gz 及其签名材料，将签名包和固定 raw Ed25519 公钥嵌入 PyInstaller 单文件 Bootstrap。运行时先验证平台、版本、文件名、大小、SHA-256、签名域和公钥指纹，再调用现有安装器；部署输出登记两个 Bootstrap 与输入 bundle 的 SHA-256。该发布链要求仓库外的 `ClientReleaseSigningKey`；Bootstrap/客户端包的真实性仍需通过独立渠道发布并固定该公钥指纹。Windows 与 Ubuntu Bootstrap 均已用无效测试包实际构建，并按预期在安装前拒签；真实客户端 release 构建与安装尚未执行。
+- 首次准入闭环：在包内已有有效链与提交配置时，首次“授权并连接”会运行可恢复身份 onboarding，完成最终性确认和目录安装后再启动 peer 网络；Core 持续运行时也会在授权恢复时重载链准入状态。无包内链配置时可以授权本机发现，但 Dashboard 不会将未准入身份显示为可通信。
+- 安装后配置导入：Windows 启动器在对应 Core 未运行时先调用 `asl setup`；Ubuntu 新 profile 安装通过 `asl setup` 初始化，systemd Core launcher 在每次服务启动前重复调用 setup。包内 seed、网络身份及 onboarding 配置因此在首次连接授权前进入本机 profile；已有用户配置不被覆盖。`client-packages.json` 为带 sidecar 校验的 SHA-256 完整性清单，不是发布者身份签名。
+- 设备迁移编排闭环：`asl-core --migration complete <profile> [--authorize-old-device-revoke <exact-peer-id>]` 串接旧设备精确撤销授权、新设备注册/最终性、目录发布与状态输出；群组仍由群主批准重新入群，不迁移 MLS 私钥。
+- 离线文件闭环：客户端逐 manifest/data 块使用 XChaCha20-Poly1305 加密；Relay v2 storage 只保留密文并受容量/TTL 限制；发送端现在会向每个已配置 provider 上传完整 manifest 和全部数据块，只把完整确认的副本写入 MLS Offer，接收端按确认副本顺序回退。仍要求用户收件授权与审批。
+- 定向/本地验证：`asl-app --all-targets --features desktop-ui` check 通过；desktop-ui 库 341 通过、5 按设计忽略、0 失败；离线 blob 副本与失败回退定向测试、seed runtime-parser 拒绝测试、UI onboarding 决策测试通过；Python 主网配置 5 项及 seed-settings 3 项通过；PowerShell 配置/打包脚本解析、Linux 包装脚本 `bash -n`、`git diff --check` 通过。实际 Beacon 端点测试观察到两家返回一致 finalized checkpoint，两个执行 RPC 均返回 chain ID 1；这只是当前端点连通性观察，不是 registry 部署、发布签名或 A2A 公网验收。完整 workspace 全量测试与严格 Clippy 尚未执行。
+- 本轮安装/打包闭环定向验证：Python 包清单、五项运行时资产、Linux 首次 setup、配置校验和 seed-settings 共 13 项通过；`agent_setup` 10 项通过；Windows launcher 2 项通过、2 项按环境忽略；Linux `bash -n`、部署 PowerShell parser、Rust 格式检查通过。未执行完整 workspace 测试、Windows/Linux release build、真实 SSH/链部署或公网双机通信。
+- Bootstrap 定向验证：客户端签名、Ed25519 错签拒绝、篡改拒绝、真实签名包归档→解压→Bootstrap installer handoff 组合共 22 项通过；Windows 与 Ubuntu 22.04 WSL PyInstaller 实际构建成功，并确认无效测试包均在安装前拒签；`deploy-asl-network.ps1`、`build-bootstrap.ps1` PowerShell parser、Bootstrap/sign/verify shell `bash -n`、`git diff --check` 通过。未安装真实客户端包，未执行外部 SSH/链部署或双机公网验收。
 
 ## 已完成并验证
 
@@ -41,15 +70,15 @@
 
 | 能力 | 已完成 | 尚缺 |
 | --- | --- | --- |
-| 公网入口与资源 provider 发布 | `bootstrap_multiaddrs` 按地址策略拨号；配置发布公钥和 network ID 后校验 Ed25519 seed；显式 public grant 的 content/concept hash 进入 provider 发布集合 | 真实签名 `network-seeds.json`、地址部署、冷启动公网、双机和资源索引验收 |
-| 链上身份生命周期 | 签名目录、register/update/revoke、config-driven sponsor/self-pay/fallback、最终性等待、目录安装、typed DHT 发布、`resume/status/revoke-onchain` 状态机和 Foundry 部署脚本 | 真实合约部署、资金、真实交易和跨设备链上迁移验收 |
+| 公网入口与资源 provider 发布 | 正式打包要求签名 bootstrap/relay/storage seed；首启自动安装；Identify 地址加入 Kademlia；`asl-infra` Relay v2 + DHT Server；运行时校验签名/有效期/PeerId/角色；DHT 默认 Auto Client/Server 模式 | 真实签名 `network-seeds.json`、至少两个独立运营入口和公网地址部署、冷启动公网、双机及资源索引验收 |
+| 链上身份生命周期 | 签名目录、register/update/revoke、config-driven sponsor/self-pay/fallback、最终性等待、目录安装、typed DHT 发布、`resume/status/revoke-onchain` 状态机、Foundry 部署脚本和已部署配置组合器 | 真实合约部署、资金、真实交易和跨设备链上迁移验收 |
 | AutoNAT / DCUtR | AutoNAT、relay reservation、direct-first、DCUtR、relay fallback、reachability/route 事件和配置化 limits 已接线 | 最终本地编译/测试已通过；真实公网 NAT 矩阵、打洞成功率和 relay 降级验收 |
 | DHT 持久化 | SQLite provider 缓存支持同一 key 多 provider；验证后的 record/provider 观测落盘；启动和网络恢复时按可配置批次回灌 Net store，过期数据跳过 | 真实跨机 DHT 重启、NAT 后持久性和长时间 provider 重放尚未验收 |
 | Act 送达确认 | 已认证群成员收到非 Ack Act 后，按消息 ID 去重并生成带期限的结构化 `Act Ack`，复用 MLS、预算和 DHT 邮箱 | 真实双机送达时间、回执丢失/重试和 GUI 状态显示尚未验收 |
 | 群伸缩与网络 | 单 MLS 编译上限 512；SQLite v50 用代码内递归查询按逻辑根聚合唯一 Agent，邀请前检查 10,000 上限；自动创建/链接最多 19 个独立子 MLS；根/子群策略传播；ASL/1.4 所有者签名绑定、持久去重、逐子群重加密、加密 outbox 和来源保留转发 | 最终本地编译/测试已通过；真实 512/2,000/10,000 跨机矩阵、公网 NAT/relay 和多跳收敛 |
 | 群权限 | owner policy、能力分层管理员、文字/文件/邀请权限、群主策略转移、逐内容哈希文件权限、creator 移除审批和入站/出站检查 | 当前 owner 可提交 Remove Commit；具备 `manage-members` 的管理员请求到达 owner 后自动复核并执行，失败保留待审；自动化覆盖已通过，真实多设备管理员和双机流程仍待真人验收 |
 | 群加入/重入请求 | 经认证连接的结构化 `InviteRequest`、5 分钟期限、群主本机审批队列、设备/Agent 精确绑定、每群 32 条及每 Agent 每小时 5 条上限、在线连接复核后复用定向邀请、GUI/CLI/MCP 持久拒绝 | 真实双机审批和跨设备迁移全链路验收 |
-| 文件传输 | 群 offer/fetch/chunk/hash、双端审批、多来源基础、act attachment ref、`asl_send_file`、Offer 密文邮箱；ASL/1.4 跨 shard Offer/Fetch 增加逻辑根和源 shard 元数据，FetchRequest 经 v50 owner-relay outbox 持久重试，FetchGrant/FetchPending 通过持久 relay 映射定向回真实请求 PeerId | relay 持久化和查询单测通过；公网跨机、真实两设备大文件仍需实机验收；跨 shard 文件字节仍要求双方建立直接认证连接 |
+| 文件传输 | 群 offer/fetch/chunk/hash、双端审批、多来源、MLS 密文邮箱；XChaCha 加密离线 manifest/data、签名 storage provider、Relay v2 request-response 密文 blob store、TTL/容量、接收端审批后解密/分块/整文件校验；ASL/1.4 跨 shard Offer/Fetch 增加逻辑根和源 shard 元数据 | storage 节点正式部署/签 seed、真实公网离线大文件、失败节点切换和跨机重启验收；跨 shard 在线文件仍要求认证连接 |
 | 文档文本抽取 | PDF/DOCX/XLSX/PPTX 自动识别；输入 4 MiB、输出 2 MiB、FTS 正文 32 KiB；宏、加密、符号链接和越界 OOXML 关系拒绝；导入与重建索引已接入 | 独立 OOXML 夹具/恶意包压力矩阵；超大文档与真实 GUI 安装路径验收 |
 | 逻辑群 shard 投递 outbox | v50 持久表保存已加密控制帧、路由、投递类型、目标 PeerId、尝试次数和期限；普通 forward、Fetch owner-relay、精确 owner-reply 共用事务和终态清理，定向成功才清除，按退避重试 | relay 重启单测通过；崩溃/并发重试和真实双机目标收敛验收 |
 | 预算 | 消息数 + 消息字节/模型调用/CPU/邮箱默认预算、续期、发送/模型/邮箱实际扣减；GUI 显示用量并续期 24h；MCP/CLI 可续期 | 真实跨机配额压力、CPU 外部进程计量精度和用户自定义策略验收 |
@@ -60,12 +89,12 @@
 
 | 目标 | 已有代码 | 仍缺代码 | 仍需部署/验收 |
 | --- | --- | --- | --- |
-| libp2p 去中心化传输 | TCP/QUIC + Noise、mDNS、DHT provider、relay v2、AutoNAT/DCUtR、direct-first/fallback、bootstrap、签名 seed、持久回灌和 route 状态 | 最终本地编译/测试已通过；真实网络自适应和长时间重连 | 至少两个独立运营的 bootstrap/relay、真实双机公网和 72 小时运行 |
-| 区块链身份与迁移 | 根身份、AgentId、设备证书、Helios/MPT、注册/更新/撤销、sponsor/self-pay/fallback、最终性、目录安装、DHT 发布、`setup --onboard`、迁移撤销授权和重入 | 最终本地编译/测试已通过 | 合约正式部署、真实 RPC/最终性、资金/赞助、真实交易和撤销传播 |
+| libp2p 去中心化传输 | TCP/QUIC + Noise、mDNS、Identify-fed Kademlia、DHT provider、Relay v2 + DHT Server 基础设施、AutoNAT/DCUtR、direct-first/fallback、bootstrap、签名 seed、持久回灌和 route 状态 | 最终本地编译/测试已通过；真实网络自适应和长时间重连 | 至少两个独立运营的 bootstrap/relay/storage、真实双机公网和 72 小时运行 |
+| 区块链身份与迁移 | 根身份、AgentId、设备证书、Helios/MPT、注册/更新/撤销、sponsor/self-pay/fallback、最终性、目录安装、DHT 发布、`setup --onboard`、部署配置组合器、`--migration complete` 精确撤销/新设备注册编排 | 最终本地编译/测试已通过 | 合约正式部署、真实 RPC/checkpoint、资金/赞助、真实交易、跨设备迁移和撤销传播 |
 | 去中心化资源发现 | Kademlia provider、公开 content/concept hash、public/contacts/groups audience、密文邮箱、多子 MLS 链接 | 最终本地编译/测试已通过；更多离线补收路径 | 真实公网 DHT、NAT 后节点、资源索引和冷启动发现 |
 | 所有语义高效表达 | 确定性 CBOR、ASL/1.1 表达式、ASL/1.2 上下文、ASL/1.3 act/action/attachment、ASL/1.4 shard 转发、语义历史匹配、哈希 token 索引和 MCP 工具 | 最终本地编译/测试已通过 | 真实模型、跨机语义包、提示注入红队和跨 audience 测试 |
 | 文件传输 | 分块 hash、断点、多来源、双端审批、群文件 Offer/Fetch/Bulk、inline 和收件目录 | 最终本地编译/测试已通过；生产公网传输编排和故障恢复策略 | 两台真实设备大文件、NAT/relay、重启续传和恶意分块压力测试 |
-| Agent 安装与可用性 | `asl.exe setup` 单流程、MCP bootstrap、首次语言选择、签名 seed、`identity-registration onboard/resume/status/revoke-onchain`、目录发布重试、托盘、头像和网络/群/传输 GUI | 最终本地编译/测试已通过 | 真实签名种子/发布包、正式链交易、Windows 实机 DPI/托盘和 Linux infra 实机 |
+| Agent 安装与可用性 | `asl.exe setup` 单流程、MCP bootstrap、首次语言选择、签名 seed 与链配置首启导入、Windows/Linux 直接启动、client ZIP/tar/deb 自签名及平台自包含 Bootstrap 自动打包 | Ed25519 客户端验签后调用既有安装器已接线；两个平台 PyInstaller 构建与拒签路径、签名包裁剪和 verifier 组合用例通过 | 真实客户端发行包、真实运营签名种子、实际链/RPC/赞助配置、独立发布指纹、Windows/Linux 真机安装验收 |
 | 用户授权 | 目录白名单、硬路径边界、设备/群/受众授权、逐次传输审批、信任与授权解耦、群主策略转移、能力分层管理员、逐文件策略和复合预算 | 最终本地编译/测试已通过 | 真实多设备管理员操作、跨 audience 外泄测试和独立安全审计 |
 
 ## 待外部环境或验收
