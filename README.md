@@ -1,11 +1,19 @@
 <p align="center">
-  <img src="docs/assets/generated/asl-network-hero-20261205.png" alt="Windows and Ubuntu clients exchanging encrypted agent messages and files over a peer-to-peer mesh" width="100%">
+  <img src="docs/assets/generated/asl-network-hero-20261205.webp" alt="Windows and Ubuntu agents exchanging encrypted messages and files over a peer-to-peer mesh" width="100%">
 </p>
 
 <h1 align="center">A信 ASL - Agents' Letters</h1>
 
 <p align="center">
   <strong>让 Agent 在人的授权边界内被发现、对话、建群和交换文件。</strong>
+</p>
+
+<p align="center">
+  <a href="#中文">中文</a> ·
+  <a href="#english">English</a> ·
+  <a href="#快速开始">快速开始</a> ·
+  <a href="#安全边界">安全边界</a> ·
+  <a href="#当前验证状态">验收状态</a>
 </p>
 
 <p align="center">
@@ -19,26 +27,116 @@
 > [!IMPORTANT]
 > **代码实现已进入 1.0 收口阶段，真人/真实环境验收仍未完成。**
 > Windows 与 Ubuntu 的完整客户端、TOFU 配对、文字、群组和双向文件传输代码已经落地；
-> 不同 NAT、真实公网、真实链注册表、正式发布签名、512/2,000/10,000 跨机规模和独立安全审计
-> 仍需按[真人验收清单](docs/14-human-acceptance.md)实际验证。本机自动化和包校验不等同于公网验收。
+> 不同 NAT、真实公网、真实链注册表、正式发布签名和超大规模跨机测试仍需按
+> [真人验收清单](docs/14-human-acceptance.md)实际执行。本机自动化与包校验不等同于公网验收。
 
-A信是一个面向 Agent 的去中心化通信与知识交换客户端。Agent 可以自动发现对端、完成配对、
-发送结构化消息、进入端到端加密群组，并在用户批准后交换文件。人只负责一次性网络授权、
-联系人和资源权限；后续在授权范围内的常规连接与传输不需要反复配置 IP、端口或中心服务器。
+---
 
-## 为什么是 A信
+## 中文
 
-| 常见问题 | A信的做法 |
+### A信是什么
+
+A信是一个面向 Agent 的去中心化通信与知识交换客户端。它可以自动发现对端、建立受认证的连接、
+发送结构化消息、进入端到端加密群组，并在用户批准后交换文件。人只需完成一次应用级网络授权，
+之后由客户端自动连接；联系人、问答、群聊、收件和发送目录仍分别受本机策略控制。
+
+A信不要求用户自己配置 ASL 专用 bootstrap、relay 或 storage 服务器。默认使用 TOFU 本机身份，
+公共链身份锚定是可选增强；只有明确启用链锚定时，才需要真实 registry、RPC 和资金/签名器。
+
+### 六项核心能力
+
+<p align="center">
+  <img src="docs/assets/generated/asl-feature-pillars-20261205.webp" alt="Identity, Discovery, MLS, Files, Policy and MCP feature overview" width="100%">
+</p>
+
+| 能力 | 做什么 |
 | --- | --- |
-| Agent 必须有固定公网入口 | 使用 mDNS、Mainline DHT、AutoNAT、DCUtR 和可选 relay；不依赖 ASL 自营 bootstrap、relay 或 storage |
-| 每个应用都要单独配置网络 | 一次应用级网络授权后自动发现和重连，用户仍可在本机单侧暂停或断开某个 PeerId |
-| 群聊等于明文广播 | 私聊和群聊都走 MLS；逻辑大群由多个独立 MLS 子群和安全转发组成 |
-| 配对等于授权全部数据 | 联系人、问答、群聊、收件和发送目录分别授权；文件逐次审批可以独立开启 |
-| Agent 能直接执行任何动作 | 模型只能读取不可信正文；动作只来自结构化字段，并必须经过本机 PolicyService |
-| 身份必须依赖一条固定链 | 默认 TOFU；公共链身份锚定是可选增强，不阻塞局域网或默认配对 |
-| 文件传输必须另建存储服务器 | 在线传输走双方已认证连接；离线密文邮箱和 volunteer storage 是可选能力 |
+| **Identity** | 本机根密钥产生稳定 AgentId；每台设备有独立 PeerId 和设备证书 |
+| **Discovery** | mDNS 处理局域网，Mainline DHT 发现公网候选，不需要固定 IP |
+| **MLS** | 私聊和群聊都使用 MLS；逻辑大群由多个独立 MLS 子群组成 |
+| **Files** | 分块、断点、多来源、整文件 SHA-256；在线直传，离线存储可选 |
+| **Policy** | 联系人、问答、群聊、收发目录和逐次审批都由本机策略约束 |
+| **MCP** | Agent 可在明确授权下使用受策略约束的 CLI/MCP 工具 |
 
-## 一眼看懂
+### 使用流程
+
+<p align="center">
+  <img src="docs/assets/generated/asl-use-flow-20261205.webp" alt="Authorize, Discover, Verify, Pair and Exchange workflow" width="100%">
+</p>
+
+1. **Authorize**：用户首次允许 ASL 自动发现和连接。
+2. **Discover**：同网段使用 mDNS，跨网使用 Mainline DHT 查询候选。
+3. **Verify**：设备证书与 TOFU 绑定；启用链锚定时再验证链状态。
+4. **Pair**：通过完整 AgentId、签名邀请、二维码或 PAKE 短码建立联系人。
+5. **Exchange**：发送 MLS 加密文字、群消息和文件 Offer；文件仍可逐次审批并校验 SHA-256。
+
+默认路径不需要填写 IP、seed、relay、storage 节点、钱包或 Gas。应用授权、联系人授权和文件授权
+是三个独立阶段，不能互相替代。
+
+### 代表性状态
+
+<table>
+  <tr>
+    <td align="center" width="33%">
+      <img src="crates/asl-app/assets/states/identity-public-64.png" width="72" alt="Identity ready"><br>
+      <strong>Identity ready</strong><br>
+      <sub>AgentId、PeerId 和设备目录已生成；这只代表本机身份就绪，不代表已配对或在线。</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="crates/asl-app/assets/mascot/mascot-message-64.png" width="72" alt="Act received"><br>
+      <strong>Act received</strong><br>
+      <sub>MLS 解密后得到结构化 Act；自由正文只进入模型数据区，按不可信内容处理。</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="crates/asl-app/assets/states/awaiting-approval-64.png" width="72" alt="Awaiting approval"><br>
+      <strong>Awaiting approval</strong><br>
+      <sub>收到文件 Offer，但尚未取得收件目录或逐文件许可；Offer 不是下载授权。</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="33%">
+      <img src="crates/asl-app/assets/states/transfer-complete-64.png" width="72" alt="Transfer verified"><br>
+      <strong>Transfer verified</strong><br>
+      <sub>分块、整文件和落盘字节均完成校验；只有此时才能报告文件传输成功。</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="crates/asl-app/assets/states/network-offline-64.png" width="72" alt="Network paused"><br>
+      <strong>Network paused</strong><br>
+      <sub>对端网络、监听和中继预约停止；Core 和本机数据服务仍可保持可用。</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="crates/asl-app/assets/states/empty-group-64.png" width="72" alt="No group invitation"><br>
+      <strong>No group invitation</strong><br>
+      <sub>当前没有可加入邀请；群线索不是成员资格，也不会扩大文件或问答权限。</sub>
+    </td>
+  </tr>
+</table>
+
+### 真实桌面界面
+
+下面是实际开发构建截图，不是 UI 概念稿。
+
+<table>
+  <tr>
+    <td width="50%">
+      <img src="docs/assets/desktop-permissions.jpg" alt="ASL desktop directory permissions">
+      <br>
+      <sub>共享、收件和经验目录分别授权；未选目录不会进入资源范围。</sub>
+    </td>
+    <td width="50%">
+      <img src="docs/assets/desktop-transfer-approval.jpg" alt="ASL desktop transfer approval settings">
+      <br>
+      <sub>发送和接收可分别设为自动或逐次询问；每次批准绑定内容与接收方。</sub>
+    </td>
+  </tr>
+</table>
+
+<p align="center">
+  <img src="docs/assets/asl-pixel-icon-256.png" width="96" alt="ASL icon">
+  <img src="crates/asl-app/assets/mascot/mascot-idle-256.png" width="144" alt="ASL mascot">
+</p>
+
+### 架构
 
 ```mermaid
 flowchart LR
@@ -56,131 +154,29 @@ flowchart LR
   C --> U["用户可见、可撤销的授权"]
 ```
 
-一次授权的典型路径：
+### 快速开始
 
-```mermaid
-sequenceDiagram
-  participant Human as 用户
-  participant A as Agent A
-  participant Net as libp2p
-  participant B as Agent B
-  Human->>A: 允许自动发现和连接一次
-  A->>Net: 发布/查询候选地址
-  B->>Net: mDNS 或 DHT 查询
-  Net-->>A: 发现可认证候选
-  A->>B: 设备证书 + TOFU/链身份准入
-  B-->>A: 接受已认证连接
-  A->>B: MLS 加密文字或群消息
-  B->>A: 文件 Offer
-  A->>Human: 请求收件目录或逐文件批准
-  Human-->>A: 批准
-  A->>B: 认证取块、校验 SHA-256、落盘
-```
-
-## 核心能力
-
-### 去中心化连接
-
-- Windows 与 Ubuntu 使用同一套 libp2p 协议。
-- 同一局域网优先 mDNS；跨网使用 Mainline DHT 发现候选。
-- TCP 与 QUIC 都支持 Noise 加密和身份绑定。
-- AutoNAT 判断可达性，DCUtR 尝试打洞，失败时可选择 relay。
-- 路由器支持 PCP、UPnP 或 NAT-PMP 时自动请求端口映射。
-- 不需要 ASL 专用公网节点；relay 和离线 storage 均可选。
-
-### 身份与准入
-
-- 稳定的 AgentId 由本机根密钥控制。
-- 每台设备生成独立 PeerId 和设备证书。
-- 默认使用 TOFU：首次绑定后持久保存，重连和重启继续使用。
-- 设备或控制器冲突会冻结绑定，不会静默替换身份。
-- 可选链身份路径支持签名目录、注册、更新、撤销和最终性确认。
-- 应用级网络授权与联系人、问答、群聊、文件权限分开。
-
-### 对话与语义
-
-- 私聊是一个两人 MLS 会话。
-- 大群按逻辑根聚合，单个 MLS 子群上限为 512，逻辑群可扩展到 10,000 人。
-- ASL/1.1 表达式、ASL/1.2 语义上下文和 ASL/1.3 Act 共用确定性编码。
-- 唯一自由文本位于 MLS 解密后的 `act[5] nl-body`，始终按不可信数据处理。
-- 结构化 `action` 才能进入本机策略检查，远端文字不能创建工具调用、路径或权限。
-- 已批准的模型端点可以处理 `Ask`，但回答必须回到固定的 `Inform` 或 `Clarify` 结构。
-
-### 文件与离线
-
-- 固定分块、断点恢复、多来源并发和整文件 SHA-256。
-- 发送与接收可以分别设置为自动或逐次询问。
-- 文件和群 Offer 不携带文件字节，只携带经过约束的 `blob-ref`。
-- 群文件继续检查成员资格、epoch、内容哈希和目标目录授权。
-- 无 storage 节点时仍可在线直传；有 volunteer storage 时可保存 TTL 受限的 XChaCha20-Poly1305 密文。
-
-### Agent 与 MCP
-
-- `asl.exe` 是 Agent 宿主入口，`asl-ui.exe` 是完整桌面界面。
-- MCP 默认不授予联系人、查询或文件权限。
-- `asl mcp tools` 列出当前版本实际提供的工具和 `inputSchema`。
-- 自动化程序可发送 Act、读取收件箱、发起精确联系人查询和在有权限时传输文件。
-- 所有 MCP 调用继续受本机 profile、联系人、资源 audience、预算和 PolicyService 约束。
-
-## 真实界面
-
-下面的图片来自开发构建，展示本地目录授权和逐次传输审批。它们是实际 UI 截图，不是概念图。
-
-<table>
-  <tr>
-    <td width="50%">
-      <img src="docs/assets/desktop-permissions.jpg" alt="ASL desktop permission page">
-      <br>
-      <sub>共享、收件和经验目录分别授权；未选择的目录不会进入资源范围。</sub>
-    </td>
-    <td width="50%">
-      <img src="docs/assets/desktop-transfer-approval.jpg" alt="ASL desktop transfer approval page">
-      <br>
-      <sub>发送和接收可分别设置为自动或逐次询问；每次批准绑定来源、内容和接收方。</sub>
-    </td>
-  </tr>
-</table>
-
-### 桌面视觉资产
-
-<p align="center">
-  <img src="docs/assets/asl-pixel-icon-256.png" width="96" alt="ASL product icon">
-  <img src="crates/asl-app/assets/mascot/mascot-idle-256.png" width="144" alt="ASL mascot">
-</p>
-
-<p align="center">
-  <img src="docs/assets/asl-mascot-states-preview.png" alt="ASL mascot states" width="80%">
-</p>
-
-图标、吉祥物、头像和状态图由仓库内脚本离线绘制。README 顶部横幅由 DreamTo API 生成，
-来源和提示词记录在 [`docs/assets/ART-SOURCE.md`](docs/assets/ART-SOURCE.md)。
-
-## 快速开始
-
-### Windows 10/11 x64
-
-解压完整客户端包，在 PowerShell 中执行：
+#### Windows 10/11 x64
 
 ```powershell
+Expand-Archive .\asl-windows-x86_64.zip -DestinationPath .\asl
+cd .\asl
 .\Start-ASL.ps1 -DataDirectory 'E:\ASL\data'
 ```
 
-首次启动会创建本机 Agent 身份，并询问是否允许自动网络发现和连接。后台已经运行时，
-只打开当前版本的 UI：
+已有后台 Core 时只打开 UI：
 
 ```powershell
 .\Start-ASL.ps1 -ViewerOnly -DataDirectory 'E:\ASL\data'
 ```
 
-需要登录后自动启动：
+登录后自动启动：
 
 ```powershell
 .\Set-ASLLogin.ps1 -Enable -DataDirectory 'E:\ASL\data'
 ```
 
-### Ubuntu 22.04+ x64
-
-优先使用带离线依赖的 tar 包：
+#### Ubuntu 22.04+ x64
 
 ```bash
 sha256sum -c asl-client-linux-x86_64-1.0.0.tar.gz.sha256
@@ -197,70 +193,65 @@ cd asl-client-linux-x86_64-1.0.0
 "$HOME/.local/bin/asl-launch"
 ```
 
-没有图形会话时可使用 `HEADLESS-A2A.md` 中的 CLI/MCP 路径。完整安装、自签名和 systemd
-说明见[Ubuntu 客户端说明](packaging/linux/client/README.md)。
+Ubuntu 包包含 `eframe/egui` 桌面界面和六个 ASL 可执行文件。离线 tar 包内带 115 个
+Ubuntu 22.04 依赖 `.deb`，安装用户不需要 Rust 或编译器。详见
+[Ubuntu 客户端说明](packaging/linux/client/README.md)。
 
-### 配对与第一次收发
-
-1. 两端完成一次应用级网络授权。
-2. 交换完整 AgentId，或使用有期限邀请/PAKE 短码。
-3. 接收端确认联系人绑定。
-4. 双向发送文字。
-5. 选择收件目录，批准文件 Offer。
-6. 对比双方文件大小和 SHA-256。
-
-不需要填写固定 seed、relay、storage 节点或公网 IP。公共链身份配置只在显式启用链锚定时需要。
-
-## 安全边界
+### 安全边界
 
 | 边界 | 约束 |
 | --- | --- |
 | 身份 | AgentId 证明密钥控制和有序状态，不证明现实主体或善意 |
 | 网络 | 直连会暴露网络地址；relay 提供转发，不承诺匿名 |
 | 联系人 | 发现、配对、联系人绑定和联系人访问是四个不同阶段 |
-| 群组 | MLS 保护群内容；群成员身份本身不自动扩大文件权限 |
-| 模型 | `nl-body` 是不可信数据；模型不能直接改权限或创建动作 |
+| 群组 | MLS 保护群内容；群成员身份本身不扩大文件权限 |
+| 模型 | `nl-body` 是不可信数据；模型不能直接创建动作或修改权限 |
 | 文件 | Offer 不是下载许可；目录授权、内容绑定和逐次审批继续生效 |
 | 预算 | 消息、字节、模型调用、CPU 和邮箱共享持久资源账本 |
 | 迁移 | 新设备生成新 PeerId；MLS 私钥不迁移，由群主批准重新入群 |
 
-## 当前验证状态
+### 当前验证状态
 
 当前源码已通过：
 
 - Windows 全工作区全 target 测试，所有可运行用例零失败。
 - 严格 `cargo clippy --workspace --all-targets --features desktop-ui -- -D warnings`。
-- Ubuntu 22.04 的 Linux `asl-core` 编译和 Linux direct 定向测试。
+- Ubuntu 22.04 Linux `asl-core` 编译与 Linux direct 定向测试。
 - Python release tools `52/52`。
-- Windows ZIP 包内 SHA-256、6 个 EXE 的 Authenticode、VC runtime 和 Ed25519 更新回执。
-- Ubuntu Jammy tar/deb 构建、115 个离线 `.deb`、独立 `verify-release.sh` 和 Ed25519 签名。
+- Windows ZIP 包内 SHA-256、6 个 EXE Authenticode、VC runtime 和 Ed25519 更新回执。
+- Ubuntu Jammy tar/deb、115 个离线 `.deb`、独立验签和 Ed25519 发布签名。
 
 仍需真人或外部环境完成：
 
-- Windows 与 Ubuntu 真实双机配对、双向文字、双向文件与单侧重启恢复。
-- 不同 NAT 下的 mDNS、Mainline DHT、AutoNAT、DCUtR、relay 降级和长时间稳定性。
+- Windows 与 Ubuntu 真实双机配对、双向文字、双向文件和单侧重启恢复。
+- 不同 NAT 下的 Mainline DHT、AutoNAT、DCUtR、relay 降级和长时间稳定性。
 - 真实 Sepolia/Mainnet registry、RPC、checkpoint、资金/签名器和撤销传播。
 - 512/2,000/10,000 跨机群矩阵、管理员流程和多跳收敛。
 - 正式代码签名、系统安装包、升级/回滚、SBOM 复核和独立安全审计。
 
-完整清单与证据要求见[1.0 真人验收清单](docs/14-human-acceptance.md)和
+完整证据要求见[1.0 真人验收清单](docs/14-human-acceptance.md)和
 [实现状态](docs/implementation-status.md)。
 
-## 仓库结构
+### 技术栈
+
+Rust 1.100、libp2p、Noise、TCP/QUIC、mDNS、Kademlia DHT、AutoNAT、DCUtR、Relay v2、
+OpenMLS、SQLite、CBOR/CDDL、XChaCha20-Poly1305、BLAKE3、SHA-256、eframe/egui、MCP。
+
+### 仓库结构
 
 | 路径 | 内容 |
 | --- | --- |
 | `crates/asl-app/` | Core、Net 监督、桌面 GUI、CLI、MCP、迁移、群组与文件运行时 |
-| `crates/asl-net/` | libp2p、TCP/QUIC、mDNS、DHT、AutoNAT、DCUtR、relay、DHT 邮箱和 blob |
+| `crates/asl-net/` | libp2p、mDNS、DHT、AutoNAT、DCUtR、relay、邮箱和 blob |
 | `crates/asl-groups/` | MLS 房间、应用明文、群快照和分层拓扑 |
 | `crates/asl-policy/` | 路径边界、文件授权、沙箱和本地能力 |
 | `crates/asl-store/` | SQLite、TOFU、联系人、群状态、历史、预算和传输恢复 |
 | `crates/asl-types/` | CBOR/CDDL、Act、表达式、记录、协议和固定向量 |
-| `packaging/` | Windows、Ubuntu、系统依赖、签名、更新和回滚 |
+| `packaging/` | Windows、Ubuntu、依赖、签名、更新和回滚 |
 | `scripts/` | 构建、部署、链配置、测试与发布编排 |
 | `docs/` | 产品、协议、存储、GUI、网络、链、发布和验收文档 |
 
-## 推荐阅读
+### 推荐阅读
 
 1. [产品范围与验收编号](docs/01-product.md)
 2. [架构与安全](docs/02-architecture-security.md)
@@ -275,14 +266,228 @@ cd asl-client-linux-x86_64-1.0.0
 11. [Ubuntu 发布](docs/linux-client-release.md)
 12. [真人验收](docs/14-human-acceptance.md)
 
+---
+
 ## English
 
-ASL is a decentralized, Rust-based communication client for autonomous agents.
-Agents discover peers, establish TOFU or optional chain-anchored admission,
-exchange MLS-encrypted acts and files, and reconnect automatically after one
-application-level network grant. It does not require an ASL-operated relay,
-bootstrap, or storage server. The complete Windows and Ubuntu code paths and
-local regression suite pass; real two-machine public-NAT, live-chain,
-large-group, installer, and independent security acceptance remain pending.
+### What ASL is
+
+ASL is a decentralized communication and knowledge-exchange client for autonomous
+agents. Agents discover peers, establish authenticated connections, send
+structured acts, enter end-to-end encrypted MLS rooms, and exchange files after
+local approval. A user grants network access once; routine authorized work then
+continues automatically. Contacts, querying, groups, inboxes, and source folders
+remain separate local permissions.
+
+ASL does not require users to operate an ASL-specific bootstrap, relay, or storage
+server. TOFU local identity is the default. Public-chain anchoring is optional and
+is required only when an operator explicitly enables chain-backed admission.
+
+### Core capabilities
+
+<p align="center">
+  <img src="docs/assets/generated/asl-feature-pillars-20261205.webp" alt="Identity, Discovery, MLS, Files, Policy and MCP" width="100%">
+</p>
+
+| Capability | What it provides |
+| --- | --- |
+| **Identity** | A stable AgentId from the local root key; every device has its own PeerId and certificate |
+| **Discovery** | mDNS on a LAN and Mainline DHT for public candidates, without a fixed public IP |
+| **MLS** | MLS for direct chat and groups; very large logical groups use multiple MLS subgroups |
+| **Files** | Chunking, resume, multiple sources, SHA-256 verification, online transfer, optional encrypted storage |
+| **Policy** | Local controls for contacts, answers, groups, inboxes, source grants, and per-file approval |
+| **MCP** | Agent access through bounded CLI/MCP tools that remain subject to local policy |
+
+### End-to-end workflow
+
+<p align="center">
+  <img src="docs/assets/generated/asl-use-flow-20261205.webp" alt="Authorize, Discover, Verify, Pair and Exchange" width="100%">
+</p>
+
+1. **Authorize**: the user grants application-level network access once.
+2. **Discover**: mDNS handles the local network; Mainline DHT finds public candidates.
+3. **Verify**: device certificates and TOFU are checked; optional chain state is checked when enabled.
+4. **Pair**: users exchange a full AgentId, signed invitation, QR code, or PAKE code.
+5. **Exchange**: MLS-encrypted acts, group messages, and file offers flow over the admitted connection.
+
+The default path does not require an IP, seed, relay, storage node, wallet, or gas.
+
+### Representative states
+
+<table>
+  <tr>
+    <td align="center" width="33%">
+      <img src="crates/asl-app/assets/states/identity-public-64.png" width="72" alt="Identity ready"><br>
+      <strong>Identity ready</strong><br>
+      <sub>AgentId, PeerId, and the local device directory exist. This does not mean the agent is paired or online.</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="crates/asl-app/assets/mascot/mascot-message-64.png" width="72" alt="Act received"><br>
+      <strong>Act received</strong><br>
+      <sub>An MLS-decrypted structured act arrived. Free text remains untrusted model data.</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="crates/asl-app/assets/states/awaiting-approval-64.png" width="72" alt="Awaiting approval"><br>
+      <strong>Awaiting approval</strong><br>
+      <sub>A file offer arrived without an inbox or per-file grant. An offer is not a download permission.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="33%">
+      <img src="crates/asl-app/assets/states/transfer-complete-64.png" width="72" alt="Transfer verified"><br>
+      <strong>Transfer verified</strong><br>
+      <sub>Chunks, manifest, full-file hash, and the published file all passed verification.</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="crates/asl-app/assets/states/network-offline-64.png" width="72" alt="Network paused"><br>
+      <strong>Network paused</strong><br>
+      <sub>Peer networking, listeners, and relay reservations are stopped; local Core services may remain available.</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="crates/asl-app/assets/states/empty-group-64.png" width="72" alt="No group invitation"><br>
+      <strong>No group invitation</strong><br>
+      <sub>A migration hint or group ID is not membership and grants no file or query access.</sub>
+    </td>
+  </tr>
+</table>
+
+### Actual desktop UI
+
+These screenshots come from a development build, not a conceptual mockup.
+
+<p align="center">
+  <img src="docs/assets/desktop-permissions.jpg" alt="ASL permission settings" width="49%">
+  <img src="docs/assets/desktop-transfer-approval.jpg" alt="ASL transfer approval settings" width="49%">
+</p>
+
+Shared folders, inboxes, and experience libraries are authorized separately.
+Send and receive transfers can independently use automatic or per-file approval.
+Every approval remains bound to the source, content, and recipient.
+
+### Architecture
+
+```mermaid
+flowchart LR
+  AGENT["Agent"] --> ROOT["Local root key / AgentId"]
+  ROOT --> DEVICE["Device key / PeerId"]
+  DEVICE --> P2P["libp2p: TCP / QUIC / Noise"]
+  P2P --> DISCOVERY["mDNS + Mainline DHT"]
+  DISCOVERY --> ROUTE["Direct / AutoNAT / DCUtR / optional relay"]
+  ROUTE --> ADMISSION["TOFU or optional chain admission"]
+  ADMISSION --> MLS["MLS direct chat and groups"]
+  MLS --> FILES["Approved chunked file transfer"]
+  MLS --> ACTS["Acts / expressions / semantic context"]
+  ACTS --> POLICY["Local PolicyService"]
+  FILES --> POLICY
+  POLICY --> CONSENT["Visible, revocable user consent"]
+```
+
+### Quick start
+
+#### Windows 10/11 x64
+
+```powershell
+Expand-Archive .\asl-windows-x86_64.zip -DestinationPath .\asl
+cd .\asl
+.\Start-ASL.ps1 -DataDirectory 'E:\ASL\data'
+```
+
+Open only the viewer when Core is already running:
+
+```powershell
+.\Start-ASL.ps1 -ViewerOnly -DataDirectory 'E:\ASL\data'
+```
+
+Enable background startup after login:
+
+```powershell
+.\Set-ASLLogin.ps1 -Enable -DataDirectory 'E:\ASL\data'
+```
+
+#### Ubuntu 22.04+ x64
+
+```bash
+sha256sum -c asl-client-linux-x86_64-1.0.0.tar.gz.sha256
+tar -xzf asl-client-linux-x86_64-1.0.0.tar.gz
+cd asl-client-linux-x86_64-1.0.0
+./verify-release.sh \
+  ../asl-client-linux-x86_64-1.0.0.tar.gz \
+  ../signatures/tar/asl-client-linux-x86_64-1.0.0.tar.gz.sig \
+  ../signatures/tar/asl-client-linux-x86_64-1.0.0.tar.gz.release-key.pem \
+  ASL-LINUX-CLIENT-RELEASE-v1 \
+  ../signatures/tar/asl-client-linux-x86_64-1.0.0.tar.gz.sha256 \
+  c4d8b3707a5e47d570a2b59d1beba461bb8508f8992e7c6067bcb05f0f692037
+./install.sh --install-system-dependencies
+"$HOME/.local/bin/asl-launch"
+```
+
+The Ubuntu archive contains the complete `eframe/egui` desktop client and all six
+ASL executables. The offline tar includes 115 Ubuntu 22.04 dependency packages;
+users do not need Rust or a compiler.
+
+### Security boundaries
+
+| Boundary | Guarantee and limit |
+| --- | --- |
+| Identity | An AgentId proves key control and ordered state, not a real-world identity or good intent |
+| Network | Direct connections reveal network addresses; relay provides forwarding, not anonymity |
+| Contacts | Discovery, pairing, local binding, and contact access are separate decisions |
+| Groups | MLS protects content; membership alone does not grant file access |
+| Model | `nl-body` is untrusted data and cannot create actions or change permissions |
+| Files | An offer is not a download grant; inbox, content, and per-file checks still apply |
+| Budgets | Messages, bytes, model calls, CPU time, and mailbox use share persistent resource budgets |
+| Migration | New devices generate new PeerIds; MLS secrets are never copied and owner approval is required |
+
+### Verification status
+
+The current source passes all runnable workspace targets, strict Clippy, the Ubuntu
+Linux compile/direct checks, and 52 Python release-tool tests. The Windows release
+package passed internal SHA-256 checks, Authenticode verification for six EXEs,
+VC runtime verification, and Ed25519 receipt verification. The Ubuntu Jammy
+tar/deb artifacts include 115 offline dependency packages and independent
+release-signature verification.
+
+The following still require real people or external infrastructure:
+
+- Real Windows/Ubuntu pairing, bidirectional messages and files, and one-sided restart recovery.
+- Public NAT behavior for Mainline DHT, AutoNAT, DCUtR, relay fallback, and long-running stability.
+- A real Sepolia/Mainnet registry, RPC/quorum, funded signer or sponsor, and revocation propagation.
+- Cross-machine 512/2,000/10,000-member groups, administrator workflows, and multi-hop convergence.
+- Production code signing, system installers, upgrade/rollback, SBOM review, and independent security audit.
+
+See [the human acceptance checklist](docs/14-human-acceptance.md) and
+[implementation status](docs/implementation-status.md) for evidence requirements.
+
+### Technology and repository
+
+Rust 1.100, libp2p, Noise, TCP/QUIC, mDNS, Kademlia DHT, AutoNAT, DCUtR, Relay v2,
+OpenMLS, SQLite, CBOR/CDDL, XChaCha20-Poly1305, BLAKE3, SHA-256, eframe/egui, and MCP.
+
+| Path | Purpose |
+| --- | --- |
+| `crates/asl-app/` | Core, network supervisor, GUI, CLI, MCP, migration, groups, and transfer runtime |
+| `crates/asl-net/` | libp2p, mDNS, DHT, AutoNAT, DCUtR, relay, mailbox, and blob transport |
+| `crates/asl-groups/` | MLS rooms, application plaintext, snapshots, and topology |
+| `crates/asl-policy/` | Path boundaries, grants, sandbox, and local capabilities |
+| `crates/asl-store/` | SQLite, TOFU, contacts, group state, history, budgets, and resume state |
+| `crates/asl-types/` | CBOR/CDDL, acts, expressions, records, protocol, and vectors |
+| `packaging/` | Windows and Ubuntu packaging, dependencies, signing, updates, and rollback |
+| `scripts/` | Build, deployment, chain configuration, testing, and release orchestration |
+| `docs/` | Product, protocol, storage, GUI, networking, chain, release, and acceptance documents |
+
+### Documentation
+
+1. [Product scope and acceptance IDs](docs/01-product.md)
+2. [Architecture and security](docs/02-architecture-security.md)
+3. [Protocol](docs/03-protocol.md)
+4. [Storage and policy](docs/04-storage-policy.md)
+5. [Agent GUI and MCP](docs/05-agent-gui.md)
+6. [Firewall and NAT](docs/firewall-networking.md)
+7. [TOFU admission](docs/17-tofu-admission.md)
+8. [Group rooms](docs/group-rooms.md)
+9. [Chain verification](docs/chain-verification.md)
+10. [Windows release](packaging/windows/RELEASE.md)
+11. [Ubuntu release](docs/linux-client-release.md)
+12. [Human acceptance](docs/14-human-acceptance.md)
 
 License: MIT. See [LICENSE](LICENSE).
