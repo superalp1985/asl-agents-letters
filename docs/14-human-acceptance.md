@@ -1,6 +1,6 @@
 # ASL 1.0 真人/真实环境验收清单
 
-状态：代码和本机自动化验收已完成；以下项目不能由本机单元测试或回环测试替代。全部完成前，构建产物只标记为测试包。
+状态：本地网络授权、局域网发现路径和单方断开已实现并完成定向自动化验证；以下 Windows/Ubuntu 防火墙、mDNS 多播与跨公网验收不能由本机模拟测试替代。全部完成前，构建产物只标记为测试包。
 
 ## 1. Windows 11 x64 与 Ubuntu 22.04+ 完整客户端
 
@@ -9,18 +9,22 @@
 - 验证错误 PAKE 短码一次后失效；关闭并重启后旧短码不能再次尝试。
 - 双方互发结构化 `Act`、查询、回答、表达和附件引用；确认没有被迫使用自由文本。
 - 双向传文件，覆盖每次询问、自动授权、拒绝、断线、重启续传和整文件哈希。
+- 两个 storage 节点保持在线时，发送文件并关闭发送端；接收端仅凭已收 MLS Offer 完成审批、从密文 storage 拉取、解密并验证整文件 hash。另验证无 storage 确认时 UI 不报告离线可取。
 - 验证关闭窗口隐藏到托盘、提示音开关、托盘菜单和真正退出。
 - 在 100%、125%、150%、200% 缩放，以及中文/英文和长名称下截图并检查文字不重叠。
 - Ubuntu 同时验证 `.deb` 在线依赖安装和带 `.deb` 的离线 tar 包安装；全新系统不得要求 Rust、Cargo 或单独编译。
 - Windows 便携包必须在未安装 VC++ 运行库的干净系统启动，确认包内 `vcruntime140.dll` 生效。
 - 两平台分别使用签名清单引导器安装；篡改清单、替换包或替换引导器必须失败。
 - 记录发布公钥指纹、清单 tag/commit 和下载文件 SHA-256；不得只依赖 GitHub 同页的哈希文件。
-- Windows 首次允许专用网络和公网直连时分别确认 UAC；核对只生成 `asl-net.exe` 的 TCP 4001/UDP 4002 规则，关闭直连后规则被删除。
-- 一台公网云主机只开放 TCP 4001/UDP 4002，NAT 后客户端主动连接成功；拒绝或撤销直连后不能保留入站放行。
+- 首次启动在 Windows 与 Ubuntu 分别只执行一次 ASL 自动连接授权。Windows 核对授权规则绑定 `asl-net.exe` 与稳定 AppContainer SID，且只允许本地子网；Ubuntu 在 UFW 已启用时只新增私网来源规则，不启用原本关闭的防火墙。
+- 两台同一局域网设备不输入 IP/端口、不配置路由器端口转发，通过 mDNS 发现并完成身份准入；拒绝身份准入的设备不得收发 Agent 消息。
+- 两台不同网络的设备在不配置 ASL 专用节点的条件下，通过 Mainline DHT 找到候选并尝试直连；记录 PCP/UPnP/NAT-PMP 映射结果、AutoNAT 与连接状态。CGNAT/双重 NAT 下可另外启用志愿 relay。
+- 一方对指定 PeerId 执行“断开并停止重连”，验证现有连接关闭且该设备不再自动重拨；另一方关系、好友授权和群成员状态不变。显式“允许重连”后恢复发现/拨号。
 
-## 2. 公网 NAT、relay 与 AppContainer
+## 2. 局域网、公网 NAT、relay 与 AppContainer
 
-- 两台机器位于不同 NAT 后，使用独立 bootstrap 和 relay 配置完成首次入网。
+- 两台同网段设备使用 mDNS 自动发现；跨 VLAN/子网设备通过通用 Mainline DHT 公网发现，不要求 mDNS 穿越路由器。
+- 两台机器位于不同 NAT 后，验证客户端自动申请路由器映射和 direct-first 连接；不要依赖固定 ASL bootstrap 或 relay。若网关是 CGNAT/双重 NAT，再记录志愿 relay 的可用性。
 - 记录 AutoNAT 结果、DCUtR 直连升级、relay 降级、断网重连和 route 失败原因。
 - 在管理员 PowerShell 中执行 AppContainer 回环测试；核对临时防火墙豁免被清理。
 - 至少运行 72 小时，覆盖重启、离线 owner、目标设备重连、跨 shard Fetch 和邮箱补收。
@@ -47,7 +51,7 @@
 
 ## 6. 真实区块链
 
-- 在目标网络部署身份注册表，配置真实 RPC、可信 checkpoint、合约地址和代码哈希。
+- 公共链身份路径使用实际部署的 IdentityRegistry 与 RPC 配置。`deploy-asl-network.ps1` 可选部署志愿 `asl-infra` relay/storage 和签名 seed，但普通客户端发现不得依赖这些 ASL 服务。检查真实 registry 交易、最终区块和 Beacon finalized checkpoint 证据；用户安装时不手填 RPC/checkpoint。
 - 验证 sponsor、自付和 fallback 三条路径，以及注册、更新、最终性等待、撤销和迁移。
 - 保存交易哈希、最终区块、证明输入摘要和撤销结果；不得在仓库写死地址、RPC 或私钥。
 

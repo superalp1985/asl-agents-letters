@@ -261,6 +261,7 @@ fn identity_revision(
     let peer = bs58::encode(peer.as_bytes()).into_string();
     let revision: i64 = db.query_row("SELECT revision FROM policy_state WHERE singleton=1
         AND NOT EXISTS(SELECT 1 FROM identity_registry_states WHERE agent_id=?1 AND status='revoked')
+        AND NOT EXISTS(SELECT 1 FROM agents WHERE agent_id=?1 AND identity_state IN ('changed','revoked'))
         AND NOT EXISTS(SELECT 1 FROM device_identities WHERE peer_id=?2 AND
             (agent_id<>?1 OR revoked_at_ms IS NOT NULL OR certificate_expires_ms<=?3))",
         params![agent,peer,current_time_ms()],|r|r.get(0))

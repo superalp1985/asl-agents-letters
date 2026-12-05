@@ -28,7 +28,7 @@ pub(super) fn review(args: &[std::ffi::OsString]) -> Result<(), AslError> {
     let home =
         std::path::PathBuf::from(std::env::var_os("ASL_HOME").ok_or(AslError::InvalidStorageRoot)?);
     let paths = AppPaths::open_existing(&home)?;
-    let _pin = asl_policy::snapshot_files::PinnedHome::open(&home)?;
+    let _pin = asl_policy::snapshot_files::PinnedHome::open(paths.dos_root())?;
     let db = paths.existing_state_database()?;
     let agent = AgentIdentity::load_protected(&paths.agent_root_key())?.agent_id();
     let device = DeviceIdentity::load_protected(&paths.device_key())?.peer_id();

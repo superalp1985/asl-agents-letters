@@ -112,6 +112,7 @@ async fn run_async(
             _ = response_sweep.tick() => bridge.expire_responses(),
         }
     };
+    bridge.transport.stop_port_mappings().await;
     drop(commands);
     let _ = reader_thread.join();
     result
@@ -169,6 +170,15 @@ impl NetworkBridge {
                 self.send_operation_result(operation_id, result, writer)?;
                 Ok(false)
             }
+            IpcMessage::ListenLan {
+                operation_id,
+                kind,
+                port,
+            } => {
+                let result = self.transport.listen_on_lan_interfaces(kind, port);
+                self.send_operation_result(operation_id, result, writer)?;
+                Ok(false)
+            }
             IpcMessage::Dial {
                 operation_id,
                 kind,
@@ -200,6 +210,15 @@ impl NetworkBridge {
                 if result.is_ok() {
                     self.pending_dials.insert(peer_id, operation_id);
                 }
+                self.send_operation_result(operation_id, result, writer)?;
+                Ok(false)
+            }
+            IpcMessage::SetPeerBlocked {
+                operation_id,
+                peer_id,
+                blocked,
+            } => {
+                let result = self.transport.set_peer_blocked(&peer_id, blocked);
                 self.send_operation_result(operation_id, result, writer)?;
                 Ok(false)
             }
@@ -276,6 +295,16 @@ impl NetworkBridge {
                         self.pending_mailbox_puts.insert(query_id, operation_id);
                     }
                     Err(error) => self.send_operation_result(operation_id, Err(error), writer)?,
+                }
+                Ok(false)
+            }
+            IpcMessage::RequestBlob { address, request } => {
+                let operation_id = request.request_id.0;
+                let result = asl_net::relay::parse_relay_endpoint_bytes(address)
+                    .and_then(|address| asl_net::relay::parse_relay_endpoint(&address))
+                    .and_then(|endpoint| self.transport.request_blob(&endpoint, request));
+                if let Err(error) = result {
+                    self.send_operation_result(operation_id, Err(error), writer)?;
                 }
                 Ok(false)
             }
@@ -1174,6 +1203,19 @@ impl NetworkBridge {
                     self.send_operation_result(operation_id, result, writer)
                         .map_err(|_| AslError::SandboxUnavailable)?;
                 }
+            }
+            TransportEvent::BlobResponse { peer_id, response } => {
+                let peer_id = asl_types::ids::PeerId::from_bytes(peer_id.to_bytes())
+                    .map_err(|_| AslError::InvalidIdentity)?;
+                writer.send(&IpcMessage::BlobResponse { peer_id, response })?;
+            }
+            TransportEvent::BlobRequestFailed { request_id } => {
+                self.send_operation_result(
+                    request_id,
+                    Err(io::ErrorKind::NotConnected.into()),
+                    writer,
+                )
+                .map_err(|_| AslError::SandboxUnavailable)?;
             }
             TransportEvent::InboundRejected => {}
             TransportEvent::Connected { connection } => {

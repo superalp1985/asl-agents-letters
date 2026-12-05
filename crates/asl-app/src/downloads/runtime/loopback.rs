@@ -164,6 +164,7 @@ async fn verify_download(scenario: Scenario) {
                     bridge.poll(now, |request| {
                         let device = match &request {
                             WorkerRequest::Fetch {source, ..} | WorkerRequest::Bulk {source, ..} => source,
+                            WorkerRequest::OfflineBlob { .. } => return Err(AslError::NotFound),
                         };
                         let (connection_id, source) = &peers[&device.peer_id];
                         assert_eq!(device, source);
@@ -172,6 +173,7 @@ async fn verify_download(scenario: Scenario) {
                             return Err(match request {
                                 WorkerRequest::Fetch { .. } => AslError::NotFound,
                                 WorkerRequest::Bulk { .. } => AslError::InvalidIdentity,
+                                WorkerRequest::OfflineBlob { .. } => AslError::NotFound,
                             });
                         }
                         let client = &clients[connection_id];
@@ -188,8 +190,9 @@ async fn verify_download(scenario: Scenario) {
                                 let token = dialer.send_bulk_request(client, request.clone())?;
                                 assert!(bulk.insert(request.request_id, (token, request)).is_none());
                             }
+                            WorkerRequest::OfflineBlob { .. } => return Err(AslError::NotFound),
                         }
-                        Ok(Some(*connection_id))
+                        Ok(WorkerReply::Connection(Some(*connection_id)))
                     });
                 }
                 event = dialer.next_event() => match event.unwrap() {

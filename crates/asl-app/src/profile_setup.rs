@@ -15,6 +15,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     identity::{AgentIdentity, DeviceIdentity},
+    identity_registration::prepare_device_directory,
     identity_onboarding::{
         self, GuidedSetupStatusV1, IdentityOnboardingConfigV1, SetupConfigurationStateV1,
         SetupStageV1,
@@ -84,16 +85,20 @@ pub fn run(args: &[OsString]) -> Result<(), AslError> {
         .as_deref()
         .map(read_setup_config)
         .transpose()?;
+    let executable = env::current_exe()?;
+    let install_directory = executable.parent().ok_or(AslError::SandboxUnavailable)?;
+    let packaged_settings = install_directory
+        .join("assets")
+        .join("network-settings-v1.json");
     if let (Some(settings), Some(bytes)) = (&network_settings, explicit_signed_seeds.as_deref()) {
         if !settings.bootstrap_multiaddrs.is_empty() {
             return Err(AslError::InvalidIdentity);
         }
         let mut verified_settings = settings.clone();
+        verified_settings.import_packaged_seed_trust_if_missing(&packaged_settings)?;
         verified_settings.apply_signed_seeds(bytes, crate::supervisor::unix_time_ms()?)?;
     }
 
-    let executable = env::current_exe()?;
-    let install_directory = executable.parent().ok_or(AslError::SandboxUnavailable)?;
     let core = install_directory.join(format!("asl-core{}", env::consts::EXE_SUFFIX));
     let packaged_seeds = install_directory.join("assets").join("network-seeds.json");
     validate_local_absolute_path(&core)?;
@@ -119,37 +124,44 @@ pub fn run(args: &[OsString]) -> Result<(), AslError> {
         ],
     )?;
     let paths = AppPaths::open_existing(&data_directory)?;
+    if options.network_settings.is_none() {
+        NetworkSettingsV1::install_packaged_settings_if_missing(
+            &paths.network_settings_configuration(),
+            &packaged_settings,
+        )?;
+    }
+    install_packaged_identity_configs(
+        &paths,
+        install_directory,
+        options.network_identity_config.is_none(),
+        options.onboarding_config.is_none(),
+    )?;
 
     let mut effective_network_settings = match &network_settings {
-        Some(settings) => settings.clone(),
-        None => NetworkSettingsV1::load(&paths.network_settings_configuration())?,
+        Some(settings) => {
+            let mut settings = settings.clone();
+            settings.import_packaged_seed_trust_if_missing(&packaged_settings)?;
+            settings
+        }
+        None => NetworkSettingsV1::load_with_packaged_seed_trust(
+            &paths.network_settings_configuration(),
+            &packaged_settings,
+        )?,
     };
+    let profile_network_settings = effective_network_settings.clone();
     let now_ms = crate::supervisor::unix_time_ms()?;
     let profile_seeds = paths.network_seeds();
-    let signed_seeds = if let Some(bytes) = explicit_signed_seeds {
-        Some(bytes)
-    } else if effective_network_settings.bootstrap_multiaddrs.is_empty()
-        && effective_network_settings.network_seed_public_key.is_some()
-        && packaged_seeds.try_exists()?
-    {
-        let bytes = read_setup_config(&packaged_seeds)?;
-        let packaged = effective_network_settings.signed_seed_status(&bytes, now_ms)?;
-        let current = effective_network_settings
-            .signed_seed_file_status(&profile_seeds, now_ms)
-            .ok()
-            .flatten();
-        if current.as_ref().is_none_or(|current| {
-            packaged.generated_at_ms > current.generated_at_ms
-                || (packaged.generated_at_ms == current.generated_at_ms
-                    && packaged.expires_at_ms > current.expires_at_ms)
-        }) {
-            Some(bytes)
-        } else {
-            None
-        }
+    let packaged_update = if options.network_seeds.is_none() {
+        newer_packaged_network_seeds(
+            &effective_network_settings,
+            &profile_seeds,
+            &packaged_seeds,
+            now_ms,
+        )?
     } else {
         None
     };
+    let signed_seeds = explicit_signed_seeds.or(packaged_update);
     if let Some(bytes) = signed_seeds.as_deref() {
         if !effective_network_settings.bootstrap_multiaddrs.is_empty() {
             return Err(AslError::InvalidIdentity);
@@ -158,8 +170,9 @@ pub fn run(args: &[OsString]) -> Result<(), AslError> {
     }
 
     let mut installs = Vec::new();
-    if let Some(settings) = &network_settings {
-        let bytes = serde_json::to_vec(settings).map_err(|_| AslError::InvalidIdentity)?;
+    if network_settings.is_some() {
+        let bytes =
+            serde_json::to_vec(&profile_network_settings).map_err(|_| AslError::InvalidIdentity)?;
         installs.push((bytes, paths.network_settings_configuration()));
     }
     if let Some(source) = &options.network_identity_config {
@@ -184,6 +197,10 @@ pub fn run(args: &[OsString]) -> Result<(), AslError> {
     if let Some(bytes) = signed_seeds.as_deref() {
         install_refreshable_setup_bytes(bytes, &profile_seeds)?;
     }
+    let identity = AgentIdentity::load_protected(&paths.agent_root_key())?;
+    let device = DeviceIdentity::load_protected(&paths.device_key())?;
+    ensure_tofu_device_directory(&paths, &identity, &device)?;
+    crate::operator::ensure_app_grant(&paths)?;
 
     let onboarding_result = if options.onboard {
         let guidance = identity_onboarding::guided_setup_status(&paths)?;
@@ -361,9 +378,92 @@ fn install_setup_bytes(bytes: &[u8], destination: &Path) -> Result<(), AslError>
     Ok(())
 }
 
-fn install_refreshable_setup_bytes(bytes: &[u8], destination: &Path) -> Result<(), AslError> {
+pub(crate) fn install_packaged_identity_configs(
+    paths: &AppPaths,
+    install_directory: &Path,
+    install_network_identity: bool,
+    install_onboarding: bool,
+) -> Result<(), AslError> {
+    if !install_network_identity && !install_onboarding {
+        return Ok(());
+    }
+    let assets = install_directory.join("assets");
+    let network_identity = assets.join("network-identity-v1.json");
+    let onboarding = assets.join("identity-onboarding-v1.json");
+    let has_network_identity = network_identity.try_exists()?;
+    let has_onboarding = onboarding.try_exists()?;
+    if has_network_identity != has_onboarding {
+        return Err(AslError::InvalidIdentity);
+    }
+    if !has_network_identity {
+        return Ok(());
+    }
+
+    validate_setup_config_path(&network_identity)?;
+    validate_setup_config_path(&onboarding)?;
+    if NetworkIdentityConfigurationV1::load(&network_identity)?.is_none() {
+        return Err(AslError::InvalidIdentity);
+    }
+    IdentityOnboardingConfigV1::load(&onboarding)?;
+
+    if install_network_identity {
+        let destination = paths.network_identity_configuration();
+        if !destination.try_exists()? {
+            install_setup_bytes(&read_setup_config(&network_identity)?, &destination)?;
+        }
+    }
+    if install_onboarding {
+        let destination = paths.identity_onboarding_configuration();
+        if !destination.try_exists()? {
+            install_setup_bytes(&read_setup_config(&onboarding)?, &destination)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn ensure_tofu_device_directory(
+    paths: &AppPaths,
+    identity: &AgentIdentity,
+    device: &DeviceIdentity,
+) -> Result<(), AslError> {
+    if NetworkIdentityConfigurationV1::load(&paths.network_identity_configuration())?.is_some() {
+        return Ok(());
+    }
+    let destination = paths.signed_device_directory();
+    validate_existing_components(&destination)?;
+    if destination.try_exists()? {
+        return Ok(());
+    }
+    let (bytes, _) = prepare_device_directory(identity, device, 0, crate::supervisor::unix_time_ms()?)?;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&destination)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+pub fn validate_network_configuration_assets(
+    network_identity: &Path,
+    onboarding: &Path,
+) -> Result<(), AslError> {
+    validate_setup_config_path(network_identity)?;
+    validate_setup_config_path(onboarding)?;
+    if NetworkIdentityConfigurationV1::load(network_identity)?.is_none() {
+        return Err(AslError::InvalidIdentity);
+    }
+    IdentityOnboardingConfigV1::load(onboarding)?;
+    println!("valid");
+    Ok(())
+}
+
+pub(crate) fn install_refreshable_setup_bytes(
+    bytes: &[u8],
+    destination: &Path,
+) -> Result<(), AslError> {
     validate_existing_components(destination)?;
-    if destination.try_exists()? && read_setup_config(destination)? == bytes {
+    if read_existing_profile_setup_bytes(destination)?.as_deref() == Some(bytes) {
         return Ok(());
     }
     let staging = destination.with_extension(format!("{:032x}.tmp", rand::random::<u128>()));
@@ -385,6 +485,55 @@ fn install_refreshable_setup_bytes(bytes: &[u8], destination: &Path) -> Result<(
     Ok(())
 }
 
+fn read_existing_profile_setup_bytes(path: &Path) -> Result<Option<Vec<u8>>, AslError> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    if !metadata.file_type().is_file() || metadata.len() > SETUP_CONFIG_MAX_BYTES {
+        return Err(AslError::InvalidIdentity);
+    }
+    let mut input = fs::File::open(path)?.take(SETUP_CONFIG_MAX_BYTES + 1);
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    input.read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > SETUP_CONFIG_MAX_BYTES {
+        return Err(AslError::QuotaExceeded);
+    }
+    Ok(Some(bytes))
+}
+
+pub(crate) fn newer_packaged_network_seeds(
+    settings: &NetworkSettingsV1,
+    profile_seeds: &Path,
+    packaged_seeds: &Path,
+    now_ms: u64,
+) -> Result<Option<Vec<u8>>, AslError> {
+    if !settings.bootstrap_multiaddrs.is_empty()
+        || settings.network_seed_public_key.is_none()
+        || !packaged_seeds.try_exists()?
+    {
+        return Ok(None);
+    }
+
+    let bytes = read_setup_config(packaged_seeds)?;
+    let packaged = settings.signed_seed_status(&bytes, now_ms)?;
+    let current = settings
+        .signed_seed_file_status(profile_seeds, now_ms)
+        .ok()
+        .flatten();
+    let needs_refresh = current.as_ref().is_none_or(|current| {
+        packaged.generated_at_ms > current.generated_at_ms
+            || (packaged.generated_at_ms == current.generated_at_ms
+                && packaged.expires_at_ms > current.expires_at_ms)
+    });
+    if needs_refresh {
+        Ok(Some(bytes))
+    } else {
+        Ok(None)
+    }
+}
+
 pub fn initialize_core_profile(json: bool) -> Result<(), AslError> {
     let root = env::var_os("ASL_HOME").ok_or(AslError::InvalidStorageRoot)?;
     let root = PathBuf::from(root);
@@ -396,6 +545,7 @@ pub fn initialize_core_profile(json: bool) -> Result<(), AslError> {
     let _owner = ProfileOwner::core(paths.dos_root())?;
     let store = open_store(&paths.state().join("asl.sqlite3"))?;
     let (agent, device) = ensure_local_identity(&paths)?;
+    ensure_tofu_device_directory(&paths, &agent, &device)?;
     print_report(
         &paths,
         &root_text,
@@ -570,7 +720,12 @@ pub(crate) fn ensure_local_identity(
     Ok((agent, device))
 }
 
-fn default_data_directory() -> Result<PathBuf, AslError> {
+pub fn ensure_minimal_local_profile(paths: &AppPaths) -> Result<(), AslError> {
+    let _ = ensure_local_identity(paths)?;
+    Ok(())
+}
+
+pub(crate) fn default_data_directory() -> Result<PathBuf, AslError> {
     #[cfg(windows)]
     let root = env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)

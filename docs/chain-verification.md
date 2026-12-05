@@ -52,9 +52,17 @@ Configuration carries the chain ID, genesis time/root, slot duration, complete
 fork schedule, checkpoint root/slot, freshness limits, registry address and
 deployment-specific runtime code hash. There is no endpoint, chain deployment
 address, sponsor, or network-specific checkpoint default in the adapter.
-Mainnet parameters and the 2023 checkpoint appear only in historical tests.
-Production remains Ethereum Mainnet according to the identity specification;
-configurability is not an automatic chain fallback.
+The adapter does not select or trust providers. Versioned profiles under
+`specs/chain-profiles/` pin chain ID, Beacon genesis, fork versions/epochs and
+provider defaults. `scripts/chain_config.py` queries two to four independently
+hosted Beacon APIs and execution RPCs, checks the selected profile, rejects
+unknown activated forks, and verifies that each Beacon provider recognizes the
+same older checkpoint as canonical and finalized. Providers no longer need to
+return the exact same latest slot. The generated checkpoint is carried by the
+release-signed package, never accepted from a peer or fetched as a new trust
+anchor by an installed client. Mainnet and Sepolia profiles are maintained;
+other chains use an explicit reviewed profile and remain unsupported until the
+Helios adapter supports their active forks.
 
 The mapping root `2`, its three-slot layout, interface version and protocol proof
 limits are format constants, not deployment addresses. Proofs are capped before
@@ -111,9 +119,9 @@ generic URL fetch API and no endpoint/checkpoint from peer messages. Public URLs
 must use HTTPS; plain HTTP is accepted only for an explicitly allowed numeric
 loopback address. Endpoint credentials are not put in Debug output or errors.
 Configured prefixes and query parameters are retained across beacon requests.
-`specs/chain-http.example.json` has intentionally empty endpoint lists; fill
-1-4 authorized URLs in each list, using objects with `url` and
-`allow_loopback_http`. It supplies no live service or trusted network defaults.
+`specs/chain-http.example.json` remains an intentionally empty example.
+Release composition uses the selected versioned profile or explicit endpoint
+overrides; installed clients still read only their locally signed configuration.
 
 Each request has connect, read and total timeouts (100-30,000 ms), no redirects,
 no implicit retries, no system proxy and no response decompression. Incremental

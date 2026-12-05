@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::fs::File;
 use std::io;
 use std::os::unix::process::CommandExt;
@@ -66,6 +67,7 @@ pub(crate) fn spawn(
         .stdin(Stdio::from(pipes.input))
         .stdout(Stdio::from(pipes.output))
         .stderr(Stdio::from(pipes.error));
+    forward_asl_home(&mut command, std::env::var_os("ASL_HOME"));
     unsafe {
         command.pre_exec(move || configure_child(memory, cpu_seconds));
     }
@@ -81,6 +83,13 @@ pub(crate) fn spawn(
         stop_watchdog,
         watchdog,
     })
+}
+
+fn forward_asl_home(command: &mut Command, value: Option<OsString>) {
+    let Some(value) = value.filter(|value| Path::new(value).is_absolute()) else {
+        return;
+    };
+    command.env("ASL_HOME", value);
 }
 
 impl Child {
@@ -235,4 +244,33 @@ fn validate_executable(path: &Path) -> Result<(), AslError> {
         return Err(AslError::SandboxUnavailable);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+
+    use super::*;
+
+    #[test]
+    fn sandbox_forwards_only_an_absolute_asl_home() {
+        let mut command = Command::new("probe");
+        command.env_clear();
+        forward_asl_home(&mut command, Some(OsString::from("/tmp/asl-home")));
+        assert_eq!(
+            command
+                .get_envs()
+                .find(|(name, _)| *name == OsStr::new("ASL_HOME")),
+            Some((OsStr::new("ASL_HOME"), Some(OsStr::new("/tmp/asl-home"))))
+        );
+
+        let mut relative = Command::new("probe");
+        relative.env_clear();
+        forward_asl_home(&mut relative, Some(OsString::from("relative/asl-home")));
+        assert!(
+            relative
+                .get_envs()
+                .all(|(name, _)| name != OsStr::new("ASL_HOME"))
+        );
+    }
 }

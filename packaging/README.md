@@ -80,19 +80,33 @@ systemd `--user` 单元以及安装/升级/卸载/验证脚本。使用 `--apt-d
 
 构建时需要 Rust、Python 3、GNU tar、gzip、strip 和 `dpkg-deb`。正式包应在
 干净工作树构建；`--allow-dirty` 只用于本地测试包。
+构建自包含 Bootstrap 还需要对应平台 Python 环境中的 PyInstaller 和
+`cryptography`；这些是构建依赖，不要求客户端用户安装 Python。
 
-Linux 平台自适应引导器：
+独立构建自包含 Bootstrap 时，先从部署输出目录裁出目标平台的已签名客户端包，再嵌入对应的 raw Ed25519 公钥。`deploy-asl-network.ps1` 会自动完成这两步和 Windows/Linux Bootstrap 构建：
 
 ```bash
+python3 ./scripts/package-client-bundle.py \
+  --root '<deployment-stage>' \
+  --platform linux \
+  --output '<new-directory>/linux-client-install-bundle.zip'
 bash ./scripts/build-bootstrap.sh \
-  "$PWD/target/asl-bootstrap-linux"
+  "$PWD/target/asl-bootstrap-linux" \
+  '<new-directory>/linux-client-install-bundle.zip' \
+  '<deployment-stage>/client-packages/windows/asl-client-windows-x86_64.release-key.ed25519'
 ```
 
-Windows 引导器：
+Windows:
 
 ```powershell
-.\scripts\build-windows-bootstrap.ps1 `
-  -OutputDirectory (Join-Path $PWD 'target\asl-bootstrap-windows')
+python .\scripts\package-client-bundle.py `
+  --root '<deployment-stage>' `
+  --platform windows `
+  --output '<new-directory>\windows-client-install-bundle.zip'
+.\scripts\build-bootstrap.ps1 `
+  -OutputDirectory (Join-Path $PWD 'target\asl-bootstrap-windows') `
+  -ClientBundle '<new-directory>\windows-client-install-bundle.zip' `
+  -ClientReleasePublicKey '<deployment-stage>\client-packages\windows\asl-client-windows-x86_64.release-key.ed25519'
 ```
 
 ## asl-infra

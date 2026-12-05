@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::address_policy::{AddressPolicy, validate_multiaddr};
+use crate::codec::{BLOB_PROTOCOL, BlobCodec, BlobRequest, BlobResponse};
 use crate::dht::BoundedRecordStore;
 use libp2p::{
     autonat, dcutr, gossipsub, identify, kad, mdns, relay,
@@ -25,6 +26,7 @@ pub(super) struct AslBehaviour {
     pub(super) identity_proof: request_response::Behaviour<IdentityProofCodec>,
     pub(super) pairing: request_response::Behaviour<PairingCodec>,
     pub(super) bulk: request_response::Behaviour<BulkCodec>,
+    pub(super) blob: request_response::Behaviour<BlobCodec>,
     pub(super) group: Toggle<request_response::Behaviour<GroupStreamCodec>>,
     pub(super) gossip: super::gossip::GossipBehaviour,
     pub(super) autonat: autonat::Behaviour,
@@ -37,12 +39,13 @@ pub(super) enum BehaviourEvent {
     Admission(Infallible),
     Discovery(DiscoveryEvent),
     Relay(relay::client::Event),
-    Identify,
+    Identify(Box<identify::Event>),
     Kad(kad::Event),
     Control(request_response::Event<WireFrame, WireFrame>),
     IdentityProof(request_response::Event<IdentityProofRequest, IdentityProof>),
     Pairing(request_response::Event<PairingInvite, PairingExchange>),
     Bulk(request_response::Event<BulkRequest, BulkResponse>),
+    Blob(request_response::Event<BlobRequest, BlobResponse>),
     Group(request_response::Event<TimedGroupEnvelope, GroupEnvelope>),
     Gossip(gossipsub::Event),
     Autonat(autonat::Event),
@@ -73,8 +76,8 @@ impl From<relay::client::Event> for BehaviourEvent {
 }
 
 impl From<identify::Event> for BehaviourEvent {
-    fn from(_: identify::Event) -> Self {
-        Self::Identify
+    fn from(value: identify::Event) -> Self {
+        Self::Identify(Box::new(value))
     }
 }
 
@@ -105,6 +108,12 @@ impl From<request_response::Event<PairingInvite, PairingExchange>> for Behaviour
 impl From<request_response::Event<BulkRequest, BulkResponse>> for BehaviourEvent {
     fn from(value: request_response::Event<BulkRequest, BulkResponse>) -> Self {
         Self::Bulk(value)
+    }
+}
+
+impl From<request_response::Event<BlobRequest, BlobResponse>> for BehaviourEvent {
+    fn from(value: request_response::Event<BlobRequest, BlobResponse>) -> Self {
+        Self::Blob(value)
     }
 }
 
@@ -171,7 +180,7 @@ impl AslBehaviour {
             .set_provider_record_ttl(Some(Duration::from_secs(60 * 60)))
             .set_provider_publication_interval(Some(Duration::from_secs(15 * 60)));
         let mut dht = kad::Behaviour::with_config(local_peer_id, store, kad_config);
-        dht.set_mode(Some(kad::Mode::Server));
+        dht.set_mode(None);
 
         let autonat_config = autonat::Config {
             timeout: traversal.autonat_request_timeout(),
@@ -211,6 +220,7 @@ impl AslBehaviour {
                 PAIRING_REQUEST_TIMEOUT,
             ),
             bulk: request_response(BulkCodec, BULK_PROTOCOL),
+            blob: request_response(BlobCodec, BLOB_PROTOCOL),
             group: loopback_groups
                 .then(|| request_response(GroupStreamCodec::new(REQUEST_TIMEOUT), GROUP_PROTOCOL))
                 .into(),
@@ -225,6 +235,14 @@ impl AslBehaviour {
         self.discovery.set_address_policy(policy)?;
         self.admission.policy = policy;
         Ok(())
+    }
+
+    pub(super) fn set_peer_blocked(
+        &mut self,
+        peer: libp2p::PeerId,
+        blocked: bool,
+    ) -> io::Result<()> {
+        self.admission.set_peer_blocked(peer, blocked)
     }
 
     pub(super) fn allow_relay_endpoint(
@@ -259,8 +277,15 @@ impl DiscoveryBehaviour {
         }
         if policy.includes_lan() && self.mdns.is_none() {
             self.mdns = Some(
-                mdns::tokio::Behaviour::new(mdns::Config::default(), self.local_peer_id)
-                    .map_err(io::Error::other)?,
+                mdns::tokio::Behaviour::new(
+                    mdns::Config {
+                        query_interval: Duration::from_secs(15),
+                        enable_ipv6: true,
+                        ..mdns::Config::default()
+                    },
+                    self.local_peer_id,
+                )
+                .map_err(io::Error::other)?,
             );
         }
         self.policy = policy;

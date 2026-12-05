@@ -75,6 +75,7 @@ fn hello(cert: &DeviceCertificate) -> Hello {
         major: 1,
         minor: 1,
         features: vec![Feature::Query],
+        signed_directory: None,
     }
 }
 

@@ -29,7 +29,7 @@ pub(super) fn run(args: &[OsString]) -> Result<(), AslError> {
         let paths = AppPaths::open_existing(&profile_dir)?;
         let database = paths.existing_state_database()?;
         let profile = if args[0] == "measure-capacity" {
-            let _pin = PinnedHome::open(&profile_dir)?;
+            let _pin = PinnedHome::open(paths.dos_root())?;
             let profile = measure_local_capacity()?;
             persist_local_capacity(&mut open_mls_runtime_store(&database)?, &profile)?;
             Some(profile)
@@ -72,7 +72,7 @@ pub(super) fn run(args: &[OsString]) -> Result<(), AslError> {
         let profile_dir =
             PathBuf::from(env::var_os("ASL_HOME").ok_or(AslError::InvalidStorageRoot)?);
         let paths = AppPaths::open_existing(&profile_dir)?;
-        let _pin = PinnedHome::open(&profile_dir)?;
+        let _pin = PinnedHome::open(paths.dos_root())?;
         if asl_app::migration::status(&paths)?.is_none() {
             return Err(AslError::NotFound);
         }
@@ -171,7 +171,7 @@ pub(super) fn run(args: &[OsString]) -> Result<(), AslError> {
     };
     let home = PathBuf::from(env::var_os("ASL_HOME").ok_or(AslError::InvalidStorageRoot)?);
     let paths = AppPaths::open_existing(&home)?;
-    let _pin = PinnedHome::open(&home)?;
+    let _pin = PinnedHome::open(paths.dos_root())?;
     let database = paths.existing_state_database()?;
     let store = open_store_read_only(&database)?;
     let config = NetworkSettingsV1::load(&paths.network_settings_configuration())?;

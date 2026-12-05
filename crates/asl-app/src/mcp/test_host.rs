@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::{path::PathBuf, time::Duration};
 
 use asl_agent::QueryScope;
 use asl_types::ids::Id128;
@@ -123,24 +123,40 @@ impl Host {
     }
 
     pub(crate) async fn notified(&mut self, kind: &str, field: &str, id: &Value) -> Value {
-        let mut line = String::new();
-        assert_ne!(self.output.read_line(&mut line).await.unwrap(), 0);
-        let notice: Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(notice["method"], "notifications/resources/updated");
-        assert_eq!(notice["params"]["uri"], stdio::AGENT_EVENTS_URI);
-        let read = self
-            .request("resources/read", json!({"uri":stdio::AGENT_EVENTS_URI}))
-            .await;
-        let snapshot: Value =
-            serde_json::from_str(read["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
-        snapshot["events"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|entry| &entry["event"])
-            .find(|e| e["kind"] == kind && &e["details"][field] == id)
-            .expect("pushed event must be readable")["details"]
-            .clone()
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for {kind} {field}={id}"
+            );
+            let mut line = String::new();
+            assert_ne!(
+                tokio::time::timeout(remaining, self.output.read_line(&mut line))
+                    .await
+                    .expect("timed out waiting for an agent event update")
+                    .unwrap(),
+                0
+            );
+            let notice: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(notice["method"], "notifications/resources/updated");
+            assert_eq!(notice["params"]["uri"], stdio::AGENT_EVENTS_URI);
+            let read = self
+                .request("resources/read", json!({"uri":stdio::AGENT_EVENTS_URI}))
+                .await;
+            let snapshot: Value =
+                serde_json::from_str(read["result"]["contents"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            if let Some(event) = snapshot["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|entry| &entry["event"])
+                .find(|event| event["kind"] == kind && &event["details"][field] == id)
+            {
+                return event["details"].clone();
+            }
+        }
     }
 
     pub(crate) async fn wait_transfer_notice(&mut self, kind: &str, transfer: &str) {
@@ -253,7 +269,7 @@ async fn tool_discovery_keeps_an_older_cores_live_attachment() {
         let task = &query["task_id"];
         assert_eq!(task, &json!("ab".repeat(16)));
         let list = host.request("tools/list", json!({})).await;
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 4);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 6);
         let denied = host
             .call("asl_recovery_task", json!({"task_id":task}))
             .await;
@@ -405,6 +421,7 @@ async fn idle_host_receives_structured_letter_and_requests_missing_inbox_without
                 expires_at_ms: 100,
                 logical_group_id: None,
                 source_room_id: None,
+                offline_blob_reference: None,
             });
             assert!(mailbox.observe(source.clone(), [1; 16], None, &offer, 3));
         }

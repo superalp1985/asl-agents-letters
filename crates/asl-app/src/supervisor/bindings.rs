@@ -49,6 +49,7 @@ struct PendingLookup {
     code: u64,
     expected_agent: Option<AgentId>,
     expires_at_ms: u64,
+    dht_completed: bool,
 }
 
 struct PendingPeer {
@@ -110,20 +111,25 @@ impl Supervisor {
         else {
             return Ok(());
         };
-        let Some(lookup) = self.contact_bindings.pending_lookups.remove(&lookup_id) else {
+        let Some(lookup) = self.contact_bindings.pending_lookups.get_mut(&lookup_id) else {
             return Ok(());
         };
         let now_ms = unix_time_ms()?;
         if now_ms >= lookup.expires_at_ms {
+            let lookup = self
+                .contact_bindings
+                .pending_lookups
+                .remove(&lookup_id)
+                .ok_or(AslError::InvalidPolicyState)?;
             let store = open_store(&self.state_database)?;
             store.finish_contact_binding_action(lookup.action_id, Err("expired"))?;
             return Ok(());
         }
-        if status != DhtLookupStatus::Completed {
-            let store = open_store(&self.state_database)?;
-            store.finish_contact_binding_action(lookup.action_id, Err("lookup_failed"))?;
-            return Ok(());
-        }
+        lookup.dht_completed = status == DhtLookupStatus::Completed;
+        let action_id = lookup.action_id;
+        let code = lookup.code;
+        let expected_agent = lookup.expected_agent;
+        let expires_at_ms = lookup.expires_at_ms;
 
         let admitted = self
             .admission
@@ -145,16 +151,14 @@ impl Supervisor {
                 .iter()
                 .find(|(_, _, peer_id)| *peer_id == provider.peer_id)
             {
-                if lookup
-                    .expected_agent
-                    .is_some_and(|expected| expected != *agent_id)
+                if expected_agent.is_some_and(|expected| expected != *agent_id)
                 {
                     continue;
                 }
                 found |= store.record_contact_binding_candidate(
                     *agent_id,
                     &provider.peer_id,
-                    lookup.code,
+                    code,
                     now_ms,
                 )?;
                 continue;
@@ -162,9 +166,9 @@ impl Supervisor {
 
             if !self.track_binding_peer(
                 &provider.peer_id,
-                lookup.code,
-                lookup.expected_agent,
-                lookup.expires_at_ms,
+                code,
+                expected_agent,
+                expires_at_ms,
             ) {
                 continue;
             }
@@ -180,16 +184,12 @@ impl Supervisor {
             }
         }
 
-        store.finish_contact_binding_action(
-            lookup.action_id,
-            Ok(if found {
-                "candidates_found"
-            } else if dial_count > 0 {
-                "searching"
-            } else {
-                "no_candidates"
-            }),
-        )?;
+        if found {
+            self.contact_bindings.pending_lookups.remove(&lookup_id);
+            store.finish_contact_binding_action(action_id, Ok("candidates_found"))?;
+        } else {
+            let _ = (action_id, dial_count);
+        }
         Ok(())
     }
 
@@ -232,22 +232,54 @@ impl Supervisor {
             AdmittedNetworkEvent::PeerAdmitted {
                 peer_id, agent_id, ..
             } => {
-                let Some(pending) = self.contact_bindings.pending_peers.remove(peer_id) else {
-                    return Ok(());
-                };
+                let pending = self.contact_bindings.pending_peers.remove(peer_id);
                 let now_ms = unix_time_ms()?;
+                let matching_lookups = self
+                    .contact_bindings
+                    .pending_lookups
+                    .iter()
+                    .filter_map(|(lookup_id, lookup)| {
+                        (now_ms < lookup.expires_at_ms
+                            && lookup
+                                .expected_agent
+                                .is_none_or(|expected| expected == *agent_id)
+                            && (lookup.expected_agent.is_some()
+                                || short_code(*agent_id) == lookup.code))
+                            .then_some(*lookup_id)
+                    })
+                    .collect::<Vec<_>>();
+                if pending.is_none() && matching_lookups.is_empty() {
+                    return Ok(());
+                }
                 let store = open_store(&self.state_database)?;
-                for request in pending {
-                    if now_ms < request.expires_at_ms
-                        && request
-                            .expected_agent
-                            .is_none_or(|expected| expected == *agent_id)
-                    {
-                        store.record_contact_binding_candidate(
+                if let Some(pending) = pending {
+                    for request in pending {
+                        if now_ms < request.expires_at_ms
+                            && request
+                                .expected_agent
+                                .is_none_or(|expected| expected == *agent_id)
+                        {
+                            store.record_contact_binding_candidate(
+                                *agent_id,
+                                peer_id,
+                                request.code,
+                                now_ms,
+                            )?;
+                        }
+                    }
+                }
+                for lookup_id in matching_lookups {
+                    if let Some(lookup) = self.contact_bindings.pending_lookups.remove(&lookup_id)
+                        && store.record_contact_binding_candidate(
                             *agent_id,
                             peer_id,
-                            request.code,
+                            lookup.code,
                             now_ms,
+                        )?
+                    {
+                        store.finish_contact_binding_action(
+                            lookup.action_id,
+                            Ok("candidates_found"),
                         )?;
                     }
                 }
@@ -315,6 +347,7 @@ impl Supervisor {
                                     expected_agent: action.agent_id,
                                     expires_at_ms: now_ms
                                         .saturating_add(BINDING_LOOKUP_LIFETIME_MS),
+                                    dht_completed: false,
                                 },
                             );
                             return Ok(());
@@ -446,21 +479,28 @@ impl Supervisor {
             return Ok(());
         }
 
-        let operation_id = fresh_id()?;
-        let key = agent_lookup_key(self.agent_identity.agent_id());
-        let key: [u8; 32] = key
-            .as_ref()
-            .try_into()
-            .map_err(|_| AslError::InvalidMessage)?;
-        let command = if should_publish {
-            NetworkCommand::StartProviding { operation_id, key }
-        } else {
-            NetworkCommand::StopProviding { operation_id, key }
-        };
-        if self.net.try_send(&command.into_ipc()?)? {
-            self.contact_bindings
-                .publication_operations
-                .insert(operation_id, should_publish);
+        let keys = [
+            agent_lookup_key(self.agent_identity.agent_id())
+                .as_ref()
+                .try_into()
+                .map_err(|_| AslError::InvalidMessage)?,
+            handle_key(short_code(self.agent_identity.agent_id()))?
+                .as_ref()
+                .try_into()
+                .map_err(|_| AslError::InvalidMessage)?,
+        ];
+        for key in keys {
+            let operation_id = fresh_id()?;
+            let command = if should_publish {
+                NetworkCommand::StartProviding { operation_id, key }
+            } else {
+                NetworkCommand::StopProviding { operation_id, key }
+            };
+            if self.net.try_send(&command.into_ipc()?)? {
+                self.contact_bindings
+                    .publication_operations
+                    .insert(operation_id, should_publish);
+            }
         }
         Ok(())
     }
@@ -474,11 +514,20 @@ impl Supervisor {
             .contact_bindings
             .pending_lookups
             .iter()
-            .filter_map(|(id, pending)| (now_ms >= pending.expires_at_ms).then_some(*id))
+            .filter_map(|(id, pending)| {
+                (now_ms >= pending.expires_at_ms).then_some((*id, pending.dht_completed))
+            })
             .collect::<Vec<_>>();
-        for id in expired_lookups {
+        for (id, dht_completed) in expired_lookups {
             if let Some(pending) = self.contact_bindings.pending_lookups.remove(&id) {
-                store.finish_contact_binding_action(pending.action_id, Err("expired"))?;
+                store.finish_contact_binding_action(
+                    pending.action_id,
+                    if dht_completed {
+                        Err("no_candidates")
+                    } else {
+                        Err("expired")
+                    },
+                )?;
             }
         }
         self.contact_bindings.pending_peers.retain(|_, requests| {

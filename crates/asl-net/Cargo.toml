@@ -10,8 +10,12 @@ asl-types = { path = "../asl-types" }
 blake3.workspace = true
 if-addrs = "=0.15.0"
 libp2p = { version = "=0.57.1", default-features = false, features = ["autonat", "dcutr", "ed25519", "gossipsub", "identify", "kad", "macros", "mdns", "noise", "quic", "relay", "request-response", "tcp", "tokio", "yamux"] }
+mainline = { version = "=8.0.1", default-features = false, features = ["async"] }
+port-control-client = { version = "=0.2.2", default-features = false, features = ["nat-pmp", "pcp", "upnp"] }
 rand.workspace = true
+sha3.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
 libp2p.workspace = true
+tempfile = "=3.27.0"

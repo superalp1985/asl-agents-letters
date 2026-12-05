@@ -21,6 +21,7 @@ pub(super) enum FileAction {
     Fetch {
         room: Hash32,
         content: Hash32,
+        file_size: u64,
         peers: Vec<Vec<u8>>,
     },
     Status,
@@ -122,7 +123,12 @@ fn handle(
             )?;
             core.libraries.import_source(&grant, Path::new(SOURCE))?;
         }
-        FileAction::Fetch { content, peers, .. } => {
+        FileAction::Fetch {
+            content,
+            file_size,
+            peers,
+            ..
+        } => {
             let sources = peers
                 .into_iter()
                 .map(|peer| {
@@ -139,6 +145,7 @@ fn handle(
                 .authorize_inbox_directory(&parent.join("inbox"), LIMIT)?;
             *ticket = Some(port.submit(DownloadJob::Fetch(Box::new(DownloadSelection {
                 content_id: content,
+                expected_file_size: file_size,
                 inbox_grant,
                 filename: DEST.into(),
                 sources,
@@ -149,6 +156,7 @@ fn handle(
                 group_logical_id: None,
                 group_source_room_id: None,
                 context_ref: None,
+                offline_blob_reference: None,
             })))?);
         }
         FileAction::Status | FileAction::WaitingForUpload => unreachable!(),
@@ -185,6 +193,7 @@ pub(super) fn verify(
         FileAction::Fetch {
             room,
             content,
+            file_size: bytes.len() as u64,
             peers: vec![source.as_bytes().to_vec()],
         },
     );
@@ -306,6 +315,7 @@ pub(super) fn verify_two_sources(
         FileAction::Fetch {
             room,
             content: left,
+            file_size: bytes.len() as u64,
             peers: sources.map(|p| p.as_bytes().to_vec()).to_vec(),
         },
     );

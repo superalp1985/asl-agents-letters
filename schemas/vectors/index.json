@@ -86,6 +86,12 @@
       "accepted": true
     },
     {
+      "name": "direct-message-v1",
+      "root": "direct-message",
+      "codec": "frame",
+      "accepted": true
+    },
+    {
       "name": "fetch-pending-v1",
       "root": "fetch-pending",
       "codec": "frame",

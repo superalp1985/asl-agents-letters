@@ -36,9 +36,9 @@ ASL 不照搬人类社交产品。在线状态、输入中、表情回复、已�
 | 群文件 | Offer 携带 content ID、媒体类型、有界 topic、逻辑根和源 shard；Fetch 可经逻辑群主路由回源 shard，字节仍走单独授权传输 | 已实现代码路径 | 跨 shard 文件字节仍要求双方建立直接认证连接；尚未做跨机验收 |
 | 撤回与封锁 | 联系人撤销、群移除、群策略 revision、MLS epoch 和传输 epoch 重验 | 已实现 | 真实多设备撤销传播和独立审计 |
 | 资源预算 | 消息、字节、模型调用、CPU 时间和密文邮箱共用持久账本 | 已实现 | 真实压力、CPU 外部计量校准 |
-| 网络安全 | TCP/QUIC + Noise、AutoNAT、relay、DCUtR、direct-first 和 relay fallback | 已实现代码闭环 | 至少两个独立 bootstrap/relay、双机 NAT 矩阵 |
+| 网络安全 | TCP/QUIC + Noise、Mainline DHT 公网发现、PCP/UPnP/NAT-PMP 映射、AutoNAT、可选 relay/DCUtR 和 direct-first | 代码接线；本轮尚未编译或实机验收 | 双机 NAT 矩阵；不要求 ASL 专用 bootstrap/relay |
 | 通知 | GUI 托盘、提示音、入站 act/Offer 通知和待授权项 | 已实现 | Windows 实机 DPI、托盘和长时间运行 |
-| 离线启动 | `asl setup`、签名 network seed、链注册恢复、DHT 目录发布重试 | 已实现 | 正式链和真实安装环境 |
+| 离线启动 | `asl setup`、可选签名 network seed、链注册恢复、DHT 目录发布重试 | 已实现 | 正式链身份配置和真实安装环境 |
 
 ## 3. 有意不照搬的功能
 

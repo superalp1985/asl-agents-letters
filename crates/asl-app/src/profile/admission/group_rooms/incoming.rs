@@ -120,7 +120,7 @@ impl CoreAdmission {
         MlsInviteEndpoints {
             inviter,
             recipient,
-            chain_id: self.resolver.deployment().chain_id,
+            chain_id: self.resolver.chain_id(),
         }
     }
 }

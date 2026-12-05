@@ -21,3 +21,7 @@ max_circuits = 64
 max_circuits_per_peer = 4
 max_circuit_seconds = 300
 max_circuit_bytes = 134217728
+
+[blob_store]
+byte_quota = 10737418240
+ttl_seconds = 604800

@@ -3,8 +3,8 @@ use asl_types::{
     ids::{Hash32, Id128, PeerId},
     protocol::{
         ContextAgreement, ContextAgreementStatus, ContextExpression, ContextOffer, ContextRequest,
-        MediaKind, Offer, ProtocolError, SemanticContextRef, WireFrame, decode_control,
-        decode_frame, encode_control, encode_frame,
+        MediaKind, Multiaddr, Offer, OfflineBlobProvider, OfflineBlobReference, ProtocolError,
+        SemanticContextRef, WireFrame, decode_control, decode_frame, encode_control, encode_frame,
     },
 };
 use cbor2::{Value, value::Integer};
@@ -28,8 +28,230 @@ fn replace_value(bytes: &[u8], key: u64, replacement: Value) -> Vec<u8> {
     cbor2::to_vec(&value).unwrap()
 }
 
+fn append_value(bytes: &[u8], key: u64, value: Value) -> Vec<u8> {
+    let mut frame: Value = cbor2::from_slice(bytes).unwrap();
+    let Value::Map(fields) = &mut frame else {
+        panic!("encoded frame must be a map");
+    };
+    fields.push((Value::Integer(Integer::from(key)), value));
+    cbor2::to_canonical_vec(&frame).unwrap()
+}
+
+fn replace_offline_blob_field(bytes: &[u8], field: u64, replacement: Value) -> Vec<u8> {
+    let mut frame: Value = cbor2::from_slice(bytes).unwrap();
+    let Value::Map(root) = &mut frame else {
+        panic!("encoded frame must be a map");
+    };
+    let (_, reference) = root
+        .iter_mut()
+        .find(|(key, _)| *key == Value::Integer(Integer::from(11)))
+        .unwrap();
+    let Value::Map(fields) = reference else {
+        panic!("offline blob reference must be a map");
+    };
+    let (_, value) = fields
+        .iter_mut()
+        .find(|(key, _)| *key == Value::Integer(Integer::from(field)))
+        .unwrap();
+    *value = replacement;
+    cbor2::to_canonical_vec(&frame).unwrap()
+}
+
+fn replace_offline_blob_provider_field(bytes: &[u8], field: u64, replacement: Value) -> Vec<u8> {
+    let mut frame: Value = cbor2::from_slice(bytes).unwrap();
+    let Value::Map(root) = &mut frame else {
+        panic!("encoded frame must be a map");
+    };
+    let (_, reference) = root
+        .iter_mut()
+        .find(|(key, _)| *key == Value::Integer(Integer::from(11)))
+        .unwrap();
+    let Value::Map(reference) = reference else {
+        panic!("offline blob reference must be a map");
+    };
+    let (_, providers) = reference
+        .iter_mut()
+        .find(|(key, _)| *key == Value::Integer(Integer::from(5)))
+        .unwrap();
+    let Value::Array(providers) = providers else {
+        panic!("providers must be an array");
+    };
+    let Value::Map(provider) = &mut providers[0] else {
+        panic!("provider must be a map");
+    };
+    let (_, value) = provider
+        .iter_mut()
+        .find(|(key, _)| *key == Value::Integer(Integer::from(field)))
+        .unwrap();
+    *value = replacement;
+    cbor2::to_canonical_vec(&frame).unwrap()
+}
+
+fn offline_blob_reference_value_provider() -> Value {
+    let peer_id = match &sample_frames()[0] {
+        WireFrame::Hello(hello) => hello.peer_id.as_bytes().to_vec(),
+        _ => unreachable!(),
+    };
+    let uint = |value: u64| Value::Integer(Integer::from(value));
+    Value::Map(vec![
+        (uint(0), Value::Bytes(peer_id)),
+        (
+            uint(1),
+            Value::Text(String::from("/ip4/192.0.2.1/tcp/4001")),
+        ),
+    ])
+}
+
+fn offline_blob_reference_value() -> Value {
+    let uint = |value: u64| Value::Integer(Integer::from(value));
+    Value::Map(vec![
+        (uint(0), Value::Bytes(vec![1; 32])),
+        (uint(1), Value::Bytes(vec![2; 32])),
+        (uint(2), Value::Bytes(vec![3; 16])),
+        (uint(3), uint(10_000)),
+        (uint(4), uint(2)),
+        (
+            uint(5),
+            Value::Array(vec![offline_blob_reference_value_provider()]),
+        ),
+    ])
+}
+
 fn hex_bytes(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+#[test]
+fn legacy_and_offline_blob_offers_round_trip() {
+    let legacy_frame = sample_frames()[3].clone();
+    let legacy_bytes = encode_frame(&legacy_frame).unwrap();
+    assert_eq!(decode_frame(&legacy_bytes).unwrap(), legacy_frame);
+    assert_eq!(
+        encode_frame(&decode_frame(&legacy_bytes).unwrap()).unwrap(),
+        legacy_bytes
+    );
+
+    let extended_bytes = append_value(&legacy_bytes, 11, offline_blob_reference_value());
+    let peer_id = match &sample_frames()[0] {
+        WireFrame::Hello(hello) => hello.peer_id.clone(),
+        _ => unreachable!(),
+    };
+    let mut extended_frame = legacy_frame;
+    let WireFrame::Offer(offer) = &mut extended_frame else {
+        unreachable!();
+    };
+    offer.offline_blob_reference = Some(OfflineBlobReference {
+        blob_id: Hash32([1; 32]),
+        encryption_key: [2; 32],
+        nonce_prefix: [3; 16],
+        retention_until_ms: 10_000,
+        encrypted_manifest_shard_count: 2,
+        providers: vec![OfflineBlobProvider {
+            peer_id,
+            multiaddr: "/ip4/192.0.2.1/tcp/4001".parse::<Multiaddr>().unwrap(),
+        }],
+    });
+    let decoded = decode_frame(&extended_bytes).unwrap();
+    assert_eq!(decoded, extended_frame);
+    assert_eq!(encode_frame(&extended_frame).unwrap(), extended_bytes);
+    assert_eq!(encode_frame(&decoded).unwrap(), extended_bytes);
+}
+
+#[test]
+fn rejects_offline_blob_reference_values_outside_field_bounds() {
+    let legacy = encode_frame(&sample_frames()[3]).unwrap();
+    let valid = append_value(&legacy, 11, offline_blob_reference_value());
+    let uint = |value: u64| Value::Integer(Integer::from(value));
+
+    for (field, value) in [
+        (3, uint(i64::MAX as u64)),
+        (4, uint(u16::MAX as u64)),
+        (
+            5,
+            Value::Array(vec![
+                offline_blob_reference_value_provider(),
+                offline_blob_reference_value_provider(),
+                offline_blob_reference_value_provider(),
+                offline_blob_reference_value_provider(),
+            ]),
+        ),
+    ] {
+        let bounded = replace_offline_blob_field(&valid, field, value);
+        assert!(
+            decode_frame(&bounded).is_ok(),
+            "offline blob field {field} must accept its maximum value"
+        );
+    }
+
+    for (field, value) in [
+        (3, uint(0)),
+        (3, uint(i64::MAX as u64 + 1)),
+        (4, uint(0)),
+        (4, uint(u16::MAX as u64 + 1)),
+        (5, Value::Array(vec![])),
+        (
+            5,
+            Value::Array(vec![
+                offline_blob_reference_value_provider(),
+                offline_blob_reference_value_provider(),
+                offline_blob_reference_value_provider(),
+                offline_blob_reference_value_provider(),
+                offline_blob_reference_value_provider(),
+            ]),
+        ),
+    ] {
+        assert!(
+            decode_frame(&replace_offline_blob_field(&valid, field, value)).is_err(),
+            "offline blob field {field} must reject its out-of-range value"
+        );
+    }
+
+    for (field, bytes) in [
+        (0, vec![0; 31]),
+        (0, vec![0; 33]),
+        (1, vec![0; 31]),
+        (1, vec![0; 33]),
+        (2, vec![0; 15]),
+        (2, vec![0; 17]),
+    ] {
+        assert!(
+            decode_frame(&replace_offline_blob_field(
+                &valid,
+                field,
+                Value::Bytes(bytes)
+            ))
+            .is_err(),
+            "offline blob field {field} must reject a wrong byte width"
+        );
+    }
+
+    assert!(
+        decode_frame(&replace_offline_blob_provider_field(
+            &valid,
+            0,
+            Value::Bytes(vec![0xff])
+        ))
+        .is_err()
+    );
+    assert!(
+        decode_frame(&replace_offline_blob_provider_field(
+            &valid,
+            1,
+            Value::Text(String::from("/invalid"))
+        ))
+        .is_err()
+    );
+    let overlong_multiaddr = "/ip4/192.0.2.1/tcp/4001".repeat(24);
+    assert!(overlong_multiaddr.len() > 512);
+    assert!(overlong_multiaddr.parse::<Multiaddr>().is_ok());
+    assert!(
+        decode_frame(&replace_offline_blob_provider_field(
+            &valid,
+            1,
+            Value::Text(overlong_multiaddr)
+        ))
+        .is_err()
+    );
 }
 
 #[test]
@@ -233,6 +455,7 @@ fn rejects_wrong_versions_bounds_and_invalid_peer_ids() {
         expires_at_ms: 200,
         logical_group_id: None,
         source_room_id: None,
+        offline_blob_reference: None,
     });
     assert!(encode_frame(&oversized).is_err());
 

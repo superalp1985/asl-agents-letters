@@ -332,6 +332,17 @@ pub(crate) fn verify_root_signature(
     signature_bytes: Signature65,
     expected_controller_address: [u8; ROOT_ADDRESS_LENGTH],
 ) -> Result<(), AslError> {
+    let controller = recover_root_address(message, signature_bytes)?;
+    if controller != expected_controller_address {
+        return Err(AslError::InvalidIdentity);
+    }
+    Ok(())
+}
+
+pub(crate) fn recover_root_address(
+    message: &[u8],
+    signature_bytes: Signature65,
+) -> Result<[u8; ROOT_ADDRESS_LENGTH], AslError> {
     let digest = Keccak256::digest(message);
     let signature =
         Signature::from_slice(&signature_bytes.0[..64]).map_err(|_| AslError::InvalidIdentity)?;
@@ -346,10 +357,7 @@ pub(crate) fn verify_root_signature(
     let recovered = VerifyingKey::recover_from_prehash(&digest, &signature, recovery_id)
         .map_err(|_| AslError::InvalidIdentity)?;
 
-    if root_address(&recovered) != expected_controller_address {
-        return Err(AslError::InvalidIdentity);
-    }
-    Ok(())
+    Ok(root_address(&recovered))
 }
 
 fn generate_root_key() -> Result<SigningKey, AslError> {

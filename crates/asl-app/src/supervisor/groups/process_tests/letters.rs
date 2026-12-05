@@ -2,11 +2,20 @@ use super::*;
 use crate::{
     direct_inbound,
     downloads::download_channel,
+    libraries::LocalLibraries,
     mcp::{HostGrant, McpWorker, test_host::Host},
     outgoing_query_channel,
+    paths::AppPaths,
     supervisor::DownloadDriverEvent,
 };
 use alloy_primitives::hex;
+use asl_store::{
+    dashboard::Dashboard,
+    group_access::GroupFileAccessKind,
+    resources::SnapshotBroker,
+    transfers::{DownloadMode, UploadMode},
+};
+use asl_types::manifest::{CHUNK_SIZE, Manifest, content_id, encode_manifest};
 
 pub(super) fn run(
     core: Supervisor,
@@ -92,13 +101,233 @@ pub(super) fn verify(registry: &Path, nodes: &[(PeerId, PathBuf, RegistryClaim);
             assert_eq!(&answer["root_task_id"], id);
             assert_eq!(answer["agent"], address(*b_id));
             assert_eq!(answer["expression"], definition);
+
             verify_inbox_request(&mut alice, b_home, a_home, &a_db).await;
+
+            let created = alice.call("asl_group_create", json!({})).await;
+            assert!(created["room"].is_string(), "{created}");
+            let room_text = created["room"].as_str().unwrap().to_owned();
+            let room = Hash32(hex::decode_to_array(&room_text).unwrap());
+            let connection = a.connection(&ready_b["peer"]);
+            a.invite(room, connection, &mut b, 1);
+
+            let act_sent = alice
+                .call(
+                    "asl_send_act",
+                    json!({
+                        "room": room_text,
+                        "act_type": "inform",
+                        "nl_body": "local MCP Agent A to Agent B",
+                        "attachments": []
+                    }),
+                )
+                .await;
+            assert!(act_sent["message_id"].is_string(), "{act_sent}");
+            let act_received = bob
+                .notified("act", "message_id", &act_sent["message_id"])
+                .await;
+            assert_eq!(
+                act_received["agent"],
+                format!("agent:{}", hex::encode(a_id.0))
+            );
+            assert_eq!(
+                act_received["room"],
+                format!("group:{}", hex::encode(room.0))
+            );
+            assert_eq!(
+                act_received["untrusted_remote_data"]["text"],
+                "local MCP Agent A to Agent B"
+            );
+
+            let reply_sent = bob
+                .call(
+                    "asl_send_act",
+                    json!({
+                        "room": room_text,
+                        "act_type": "inform",
+                        "nl_body": "local MCP Agent B to Agent A",
+                        "attachments": []
+                    }),
+                )
+                .await;
+            assert!(reply_sent["message_id"].is_string(), "{reply_sent}");
+            let reply_received = alice
+                .notified("act", "message_id", &reply_sent["message_id"])
+                .await;
+            assert_eq!(
+                reply_received["agent"],
+                format!("agent:{}", hex::encode(b_id.0))
+            );
+            assert_eq!(
+                reply_received["untrusted_remote_data"]["text"],
+                "local MCP Agent B to Agent A"
+            );
+
+            let file_bytes = b"ASL local group attachment\nsecond line\n";
+            let library = a_home.with_extension("mcp-library");
+            fs::create_dir(&library).unwrap();
+            fs::write(library.join("agent-note.md"), file_bytes).unwrap();
+            let mut sender_store = asl_store::open_store(&a_db).unwrap();
+            let local_group = sender_store.mls_room_snapshot(room).unwrap().unwrap().local_id;
+            sender_store.set_upload_mode(UploadMode::Ask).unwrap();
+            let paths = AppPaths::open_existing(a_home).unwrap();
+            let mut libraries = LocalLibraries::open(&paths).unwrap();
+            let grant = libraries
+                .authorize_directory(
+                    &library,
+                    &["md".into()],
+                    &asl_policy::Audience::Group(local_group.clone()),
+                    file_bytes.len() as u64,
+                )
+                .unwrap();
+            libraries
+                .import_source(&grant, Path::new("agent-note.md"))
+                .unwrap();
+            let manifest = Manifest {
+                file_size: file_bytes.len() as u64,
+                file_hash: *blake3::hash(file_bytes).as_bytes(),
+                chunk_hashes: file_bytes
+                    .chunks(CHUNK_SIZE as usize)
+                    .map(|chunk| *blake3::hash(chunk).as_bytes())
+                    .collect(),
+            };
+            let file_content = Hash32(content_id(&encode_manifest(&manifest).unwrap()));
+            let mut receiver_store = asl_store::open_store(&b_db).unwrap();
+            receiver_store
+                .set_download_mode(DownloadMode::Ask)
+                .unwrap();
+            assert!(
+                sender_store
+                    .group_can_access_file(
+                        &local_group,
+                        b_peer,
+                        &file_content,
+                        GroupFileAccessKind::Fetch
+                    )
+                    .unwrap(),
+                "group owner policy must allow this member to fetch the offered file"
+            );
+            let receiver_group = receiver_store
+                .mls_room_snapshot(room)
+                .unwrap()
+                .unwrap()
+                .local_id;
+            assert!(
+                receiver_store
+                    .group_can_access_file(
+                        &receiver_group,
+                        a_peer,
+                        &file_content,
+                        GroupFileAccessKind::Read
+                    )
+                    .unwrap(),
+                "receiver group policy must allow the source member to serve the file"
+            );
+            let offered = alice
+                .call(
+                    "asl_send_file",
+                    json!({
+                        "room": room_text,
+                        "content_id": hex::encode(file_content.0),
+                        "media_kind": "document",
+                        "concepts": []
+                    }),
+                )
+                .await;
+            assert_eq!(offered["content_id"], hex::encode(file_content.0), "{offered}");
+            let offer_notice = bob
+                .notified("file_offer", "message_id", &offered["offer_id"])
+                .await;
+            let received_offer_id = offer_notice["offer_id"].clone();
+
+            let inbox = b_home.with_extension("mcp-inbox");
+            fs::create_dir(&inbox).unwrap();
+            let inbox_grant = SnapshotBroker::open(b_home)
+                .unwrap()
+                .authorize_inbox_directory(&inbox, file_bytes.len() as u64)
+                .unwrap();
+            let permission = bob
+                .call("asl_receive_offer", json!({"offer_id":received_offer_id}))
+                .await;
+            assert_eq!(permission["status"], "inbox_permission_required", "{permission}");
+            let request = Dashboard::load(&b_db)
+                .unwrap()
+                .host_inbox_request
+                .expect("MCP file receive must request a local inbox authorization");
+            receiver_store
+                .decide_host_inbox(request, Some(inbox_grant), unix_time_ms().unwrap())
+                .unwrap();
+            bob.notified("inbox_permission", "status", &json!("granted"))
+                .await;
+            let queued = bob
+                .call("asl_receive_offer", json!({"offer_id":received_offer_id}))
+                .await;
+            assert_eq!(queued["status"], "queued", "{queued}");
+
+            wait_for("sender upload consent", || {
+                !sender_store.upload_consents().unwrap().is_empty()
+            });
+            let [upload] = sender_store.upload_consents().unwrap().try_into().unwrap();
+            assert_eq!(upload.content_id, file_content);
+            sender_store.decide_upload(upload.approval_id, true).unwrap();
+
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let received = loop {
+                let status = bob
+                    .call("asl_receive_offer", json!({"offer_id":received_offer_id}))
+                    .await;
+                if status["status"] == "awaiting_approval" {
+                    break status;
+                }
+                assert!(
+                    status["status"] == "queued" || status["error_code"] == "timeout",
+                    "file receive failed before approval: {status}"
+                );
+                assert!(Instant::now() < deadline, "file offer did not reach approval");
+                thread::sleep(Duration::from_millis(50));
+            };
+            let transfer = received["transfer_id"].as_str().unwrap().to_owned();
+            bob.wait_transfer_notice("file_approval_required", &transfer)
+                .await;
+            wait_for("receiver download consent", || {
+                !receiver_store.download_consents().unwrap().is_empty()
+            });
+            let [download] = receiver_store
+                .download_consents()
+                .unwrap()
+                .try_into()
+                .unwrap();
+            assert_eq!(download.content_id, file_content);
+            receiver_store
+                .decide_download(download.approval_id, true)
+                .unwrap();
+            bob.wait_transfer_notice("file_received", &transfer).await;
+            let mut received_files = fs::read_dir(&inbox)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect::<Vec<_>>();
+            assert_eq!(received_files.len(), 1);
+            let received_bytes = fs::read(received_files.pop().unwrap()).unwrap();
+            assert_eq!(received_bytes, file_bytes);
+            assert_eq!(
+                blake3::hash(&received_bytes),
+                blake3::hash(file_bytes)
+            );
+
             bob.close().await;
             alice.close().await;
         }).await.expect("host-to-host expression exchange timed out");
     });
     b.close();
     a.close();
+}
+
+fn wait_for(stage: &str, mut ready: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !ready() {
+        assert!(Instant::now() < deadline, "timed out waiting for {stage}");
+        thread::sleep(Duration::from_millis(50));
+    }
 }
 
 async fn verify_inbox_request(

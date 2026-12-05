@@ -1,12 +1,14 @@
+use asl_policy::{protect_secret, unprotect_secret};
 use asl_store::transfers::DOWNLOAD_IDLE_MS;
 use asl_transfer::bulk::MAX_INLINE_BYTES;
 use asl_transfer::scheduler::MAX_ACTIVE_SOURCES;
-use asl_types::protocol::WireFrame;
+use asl_types::manifest::decode_manifest;
+use asl_types::protocol::{OfflineBlobProvider, OfflineBlobReference, WireFrame};
 
 use super::{
     AdmittedNetworkEvent, AslError, DownloadEvent, DownloadInfo, DownloadJob, DownloadSource,
     FETCH_TIMEOUT_MS, FetchRequest, Hash32, Id128, LocalDownloads, NetworkProtocol, QueuedJob,
-    Receipt, SyncSender, TransferId, WorkerRequest,
+    Receipt, SyncSender, TransferId, WorkerReply, WorkerRequest,
 };
 use crate::{
     VerifiedFetchManifest,
@@ -29,6 +31,8 @@ pub(super) struct ActiveJob {
     events: SyncSender<DownloadEvent>,
     context_ref: Option<asl_types::protocol::SemanticContextRef>,
     host_resume: Option<(TransferId, [u8; 32])>,
+    offline_blob_reference: Option<asl_types::protocol::OfflineBlobReference>,
+    expected_file_size: u64,
 }
 
 enum State {
@@ -39,6 +43,9 @@ enum State {
         approval: Option<Approval>,
     },
     Chunks,
+    OfflineChunks {
+        transfer: TransferId,
+    },
     Inline {
         transfer: TransferId,
         pending: Option<(usize, InlineDownload, u64)>,
@@ -111,6 +118,22 @@ impl ActiveJob {
                 DownloadJob::Fetch(_) => None,
                 DownloadJob::ResumeForHost { .. } => unreachable!("resolved host job"),
             };
+            let offline_blob_reference = match &job {
+                DownloadJob::Fetch(selection) => selection.offline_blob_reference.clone(),
+                DownloadJob::Resume { .. } => resume_schedule
+                    .as_ref()
+                    .and_then(|schedule| schedule.offline_blob_reference.as_deref())
+                    .map(decode_offline_blob_reference)
+                    .transpose()?,
+                DownloadJob::ResumeForHost { .. } => unreachable!("resolved host job"),
+            };
+            let expected_file_size = match &job {
+                DownloadJob::Fetch(selection) => selection.expected_file_size,
+                DownloadJob::Resume { transfer_id, .. } => {
+                    local.broker.info(transfer_id)?.file_size
+                }
+                DownloadJob::ResumeForHost { .. } => unreachable!("resolved host job"),
+            };
             let group = match &job {
                 DownloadJob::Fetch(selection) => selection.group.clone(),
                 DownloadJob::Resume { .. } => resume_schedule
@@ -178,7 +201,15 @@ impl ActiveJob {
                         return Err(AslError::PolicyDenied);
                     }
                     let content = info.content_id;
-                    let state = begin(local, &queued.events, info)?;
+                    let state = if offline_blob_reference.is_some() {
+                        local.resume_offline_chunks(&transfer_id)?;
+                        let _ = queued.events.try_send(DownloadEvent::Started(info));
+                        State::OfflineChunks {
+                            transfer: transfer_id,
+                        }
+                    } else {
+                        begin(local, &queued.events, info)?
+                    };
                     (content, state)
                 }
                 DownloadJob::ResumeForHost { .. } => unreachable!("resolved host job"),
@@ -193,6 +224,8 @@ impl ActiveJob {
                 events: queued.events.clone(),
                 context_ref,
                 host_resume,
+                offline_blob_reference,
+                expected_file_size,
             }))
         })();
         match result {
@@ -202,6 +235,94 @@ impl ActiveJob {
                 None
             }
         }
+    }
+
+    fn step_offline_selection(
+        &mut self,
+        local: &mut LocalDownloads,
+        now: u64,
+        send: &impl Fn(WorkerRequest) -> Receipt,
+    ) -> Result<Option<TransferId>, AslError> {
+        let State::Selecting {
+            grant,
+            filename,
+            deadline,
+            approval,
+        } = &mut self.state
+        else {
+            return Err(AslError::InvalidPolicyState);
+        };
+        if *deadline <= now {
+            return Err(AslError::ExpiredMessage);
+        }
+        local.broker.ensure_active_inbox(*grant)?;
+        if let Some(approval) = approval
+            && now >= approval.next_poll
+        {
+            let consents = local.download_consents()?;
+            let decision = consents
+                .iter()
+                .find(|decision| decision.approval_id == approval.id)
+                .ok_or(AslError::PolicyDenied)?;
+            *deadline =
+                u64::try_from(decision.expires_at_ms).map_err(|_| AslError::InvalidDatabase)?;
+            approval.approved = decision.approved;
+            approval.next_poll = now.saturating_add(APPROVAL_POLL_MS);
+        }
+        if approval.as_ref().is_some_and(|pending| !pending.approved) {
+            return Ok(None);
+        }
+
+        let reference = self
+            .offline_blob_reference
+            .as_ref()
+            .ok_or(AslError::InvalidMessage)?;
+        let source = self.sources.first().ok_or(AslError::NotFound)?;
+        let manifest_event = fetch_offline_manifest(
+            reference,
+            self.content,
+            source,
+            self.root,
+            self.expected_file_size,
+            now,
+            send,
+        )?;
+        let sources = self
+            .sources
+            .iter()
+            .map(|source| source.identity.clone())
+            .collect::<Vec<_>>();
+        let info = match local.request_selected_download(
+            &manifest_event,
+            &sources,
+            *grant,
+            filename,
+            approval.as_ref().map(|pending| pending.id),
+            self.group.clone(),
+        )? {
+            DownloadStart::Started(info) => info,
+            DownloadStart::Pending {
+                approval_id,
+                transfer_id,
+            } => {
+                persist_offline_blob_reference(local, &transfer_id, reference)?;
+                *approval = Some(Approval {
+                    id: approval_id,
+                    approved: false,
+                    next_poll: now,
+                });
+                *deadline = now.saturating_add(DOWNLOAD_IDLE_MS as u64);
+                let _ = self.events.try_send(DownloadEvent::AwaitingApproval {
+                    approval_id,
+                    transfer_id,
+                });
+                return Ok(None);
+            }
+        };
+        persist_offline_blob_reference(local, &info.transfer_id, reference)?;
+        let transfer = info.transfer_id.clone();
+        let _ = self.events.try_send(DownloadEvent::Started(info));
+        Ok(Some(transfer))
     }
 
     pub(super) fn check_host_resume(&self, local: &LocalDownloads) -> Result<(), AslError> {
@@ -254,6 +375,12 @@ impl ActiveJob {
             source.observe(self.root, self.content, event, now);
         }
         let group = self.group.clone();
+        if self.offline_blob_reference.is_some() && matches!(&self.state, State::Selecting { .. }) {
+            match self.step_offline_selection(local, now, send)? {
+                Some(transfer) => self.state = State::OfflineChunks { transfer },
+                None => return Ok(None),
+            }
+        }
         if let State::Selecting {
             grant,
             filename,
@@ -361,6 +488,41 @@ impl ActiveJob {
         }
 
         match &mut self.state {
+            State::OfflineChunks { transfer } => {
+                let reference = self
+                    .offline_blob_reference
+                    .as_ref()
+                    .ok_or(AslError::InvalidPolicyState)?;
+                let transfer = transfer.clone();
+                let schedule = local.broker.schedule(&transfer)?;
+                let durable = schedule
+                    .durable_indexes
+                    .into_iter()
+                    .collect::<std::collections::HashSet<_>>();
+                for index in 0..schedule.manifest.chunk_hashes.len() {
+                    let index = u32::try_from(index).map_err(|_| AslError::QuotaExceeded)?;
+                    if durable.contains(&index) {
+                        continue;
+                    }
+                    let ciphertext = fetch_offline_blob_block(reference, index, now, send)?;
+                    let plaintext = asl_transfer::offline_blob::decrypt_block(
+                        &reference.encryption_key,
+                        &reference.nonce_prefix,
+                        &reference.blob_id.0,
+                        index,
+                        asl_transfer::offline_blob::BlobKind::Data,
+                        &ciphertext,
+                    )
+                    .map_err(|_| AslError::InvalidMessage)?;
+                    local.broker.write_offline_chunk(
+                        transfer.clone(),
+                        index,
+                        &self.sources[0].identity.peer_id,
+                        &plaintext,
+                    )?;
+                }
+                Ok(Some(local.broker.complete(transfer)?))
+            }
             State::Chunks => {
                 if local.chunks.is_none() {
                     return Err(AslError::ExpiredMessage);
@@ -538,6 +700,193 @@ fn begin(
     Ok(state)
 }
 
+fn fetch_offline_manifest(
+    reference: &asl_types::protocol::OfflineBlobReference,
+    content_id: Hash32,
+    source: &Source,
+    root_task_id: Id128,
+    expected_file_size: u64,
+    now: u64,
+    send: &impl Fn(WorkerRequest) -> Receipt,
+) -> Result<VerifiedFetchManifest, AslError> {
+    use asl_transfer::offline_blob::BlobKind;
+
+    if reference.retention_until_ms <= now
+        || reference.encrypted_manifest_shard_count == 0
+        || reference.providers.is_empty()
+    {
+        return Err(AslError::ExpiredMessage);
+    }
+    let mut bytes = Vec::new();
+    for shard in 0..reference.encrypted_manifest_shard_count {
+        let chunk_index = u32::MAX
+            .checked_sub(u32::from(shard))
+            .ok_or(AslError::InvalidMessage)?;
+        let ciphertext = fetch_offline_blob_block(reference, chunk_index, now, send)?;
+        let plaintext = asl_transfer::offline_blob::decrypt_block(
+            &reference.encryption_key,
+            &reference.nonce_prefix,
+            &reference.blob_id.0,
+            chunk_index,
+            BlobKind::Manifest,
+            &ciphertext,
+        )
+        .map_err(|_| AslError::InvalidMessage)?;
+        bytes.extend_from_slice(&plaintext);
+        if bytes.len() > asl_types::manifest::MAX_MANIFEST_LEN {
+            return Err(AslError::QuotaExceeded);
+        }
+    }
+    let manifest = decode_manifest(&bytes, content_id.0).map_err(|_| AslError::InvalidMessage)?;
+    if manifest.file_size != expected_file_size {
+        return Err(AslError::InvalidMessage);
+    }
+    Ok(VerifiedFetchManifest(
+        crate::transfer::FetchManifestDetails {
+            fetch_generation: 1,
+            fetch_request_id: Id128(rand::random()),
+            root_task_id,
+            connection_id: [0; 16],
+            agent_id: source.identity.agent_id,
+            peer_id: source.identity.peer_id.clone(),
+            content_id,
+            lease_id: Hash32([0; 32]),
+            expires_at_ms: reference.retention_until_ms,
+            manifest,
+        },
+    ))
+}
+
+fn persist_offline_blob_reference(
+    local: &mut LocalDownloads,
+    transfer: &TransferId,
+    reference: &OfflineBlobReference,
+) -> Result<(), AslError> {
+    let bytes = encode_offline_blob_reference(reference)?;
+    let protected = protect_secret(&bytes)?;
+    local.set_offline_blob_reference(transfer, &protected)
+}
+
+fn encode_offline_blob_reference(reference: &OfflineBlobReference) -> Result<Vec<u8>, AslError> {
+    serde_json::to_vec(&serde_json::json!({
+        "blob_id": alloy_primitives::hex::encode(reference.blob_id.0),
+        "encryption_key": alloy_primitives::hex::encode(reference.encryption_key),
+        "nonce_prefix": alloy_primitives::hex::encode(reference.nonce_prefix),
+        "retention_until_ms": reference.retention_until_ms,
+        "encrypted_manifest_shard_count": reference.encrypted_manifest_shard_count,
+        "providers": reference.providers.iter().map(|provider| serde_json::json!({
+            "peer_id": bs58::encode(provider.peer_id.as_bytes()).into_string(),
+            "multiaddr": provider.multiaddr.to_string(),
+        })).collect::<Vec<_>>(),
+    }))
+    .map_err(|_| AslError::InvalidMessage)
+}
+
+fn decode_offline_blob_reference(bytes: &[u8]) -> Result<OfflineBlobReference, AslError> {
+    let plaintext = unprotect_secret(bytes)?;
+    let value: serde_json::Value =
+        serde_json::from_slice(&plaintext).map_err(|_| AslError::InvalidIdentity)?;
+    let get_hex = |name: &str, length: usize| -> Result<Vec<u8>, AslError> {
+        let text = value
+            .get(name)
+            .and_then(serde_json::Value::as_str)
+            .ok_or(AslError::InvalidIdentity)?;
+        let bytes = alloy_primitives::hex::decode(text).map_err(|_| AslError::InvalidIdentity)?;
+        if bytes.len() != length {
+            return Err(AslError::InvalidIdentity);
+        }
+        Ok(bytes)
+    };
+    let providers = value
+        .get("providers")
+        .and_then(serde_json::Value::as_array)
+        .filter(|providers| !providers.is_empty() && providers.len() <= 4)
+        .ok_or(AslError::InvalidIdentity)?
+        .iter()
+        .map(|provider| {
+            let peer = provider
+                .get("peer_id")
+                .and_then(serde_json::Value::as_str)
+                .ok_or(AslError::InvalidIdentity)?;
+            let peer_id = asl_types::ids::PeerId::from_bytes(
+                bs58::decode(peer)
+                    .into_vec()
+                    .map_err(|_| AslError::InvalidIdentity)?,
+            )
+            .map_err(|_| AslError::InvalidIdentity)?;
+            let address = provider
+                .get("multiaddr")
+                .and_then(serde_json::Value::as_str)
+                .ok_or(AslError::InvalidIdentity)?
+                .to_owned();
+            let bytes = asl_net::relay::relay_endpoint_config(&address)
+                .map_err(|_| AslError::InvalidIdentity)?;
+            let address = asl_net::relay::parse_relay_endpoint_bytes(bytes)
+                .map_err(|_| AslError::InvalidIdentity)?;
+            let endpoint = asl_net::relay::parse_relay_endpoint(&address)
+                .map_err(|_| AslError::InvalidIdentity)?;
+            if asl_types::ids::PeerId::from_bytes(endpoint.peer_id.to_bytes())
+                .map_err(|_| AslError::InvalidIdentity)?
+                != peer_id
+            {
+                return Err(AslError::InvalidIdentity);
+            }
+            Ok(OfflineBlobProvider {
+                peer_id,
+                multiaddr: address,
+            })
+        })
+        .collect::<Result<Vec<_>, AslError>>()?;
+    Ok(OfflineBlobReference {
+        blob_id: Hash32(get_hex("blob_id", 32)?.try_into().unwrap()),
+        encryption_key: get_hex("encryption_key", 32)?.try_into().unwrap(),
+        nonce_prefix: get_hex("nonce_prefix", 16)?.try_into().unwrap(),
+        retention_until_ms: value
+            .get("retention_until_ms")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or(AslError::InvalidIdentity)?,
+        encrypted_manifest_shard_count: value
+            .get("encrypted_manifest_shard_count")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|value| u16::try_from(value).ok())
+            .filter(|value| *value > 0)
+            .ok_or(AslError::InvalidIdentity)?,
+        providers,
+    })
+}
+
+fn fetch_offline_blob_block(
+    reference: &asl_types::protocol::OfflineBlobReference,
+    chunk_index: u32,
+    _now: u64,
+    send: &impl Fn(WorkerRequest) -> Receipt,
+) -> Result<Vec<u8>, AslError> {
+    use asl_net::codec::{BlobOperation, BlobRequest, BlobStatus};
+
+    for provider in &reference.providers {
+        let response = match send(WorkerRequest::OfflineBlob {
+            provider: provider.clone(),
+            request: BlobRequest {
+                operation: BlobOperation::Fetch,
+                request_id: Id128(rand::random()),
+                blob_id: reference.blob_id.0,
+                chunk_index,
+                expires_at_ms: 0,
+                payload: Vec::new(),
+            },
+        }) {
+            Ok(WorkerReply::Blob(response)) => response,
+            Ok(WorkerReply::Connection(_)) => return Err(AslError::InvalidMessage),
+            Err(_) => continue,
+        };
+        if response.status != BlobStatus::Data {
+            continue;
+        }
+        return Ok(response.payload);
+    }
+    Err(AslError::NotFound)
+}
+
 fn inline_tick(
     transfer: &TransferId,
     local: &mut LocalDownloads,
@@ -575,7 +924,10 @@ fn send_bulk(
         connection_id,
         request,
     })
-    .map(|receipt| receipt.is_some())
+    .and_then(|receipt| match receipt {
+        WorkerReply::Connection(connection) => Ok(connection.is_some()),
+        WorkerReply::Blob(_) => Err(AslError::InvalidMessage),
+    })
 }
 
 impl Source {
@@ -745,14 +1097,15 @@ impl Source {
             group: group.cloned(),
             request,
         }) {
-            Ok(Some(connection)) => {
+            Ok(WorkerReply::Connection(Some(connection))) => {
                 self.fetch = Some(PendingFetch {
                     id,
                     connection,
                     deadline: now.saturating_add(FETCH_TIMEOUT_MS),
                 });
             }
-            Ok(None) => {}
+            Ok(WorkerReply::Connection(None)) => {}
+            Ok(WorkerReply::Blob(_)) => return Err(AslError::InvalidMessage),
             Err(AslError::NotFound | AslError::InvalidIdentity | AslError::ExpiredMessage) => {
                 self.next_fetch = now.saturating_add(NO_CONNECTION_POLL_MS);
             }
@@ -799,6 +1152,77 @@ mod tests {
     }
 
     #[test]
+    fn protected_offline_blob_reference_survives_restart_round_trip() {
+        let keypair = libp2p_identity::Keypair::generate_ed25519();
+        let peer = keypair.public().to_peer_id();
+        let peer_id = PeerId::from_bytes(peer.to_bytes()).unwrap();
+        let multiaddr: asl_types::protocol::Multiaddr =
+            format!("/ip4/8.8.8.8/tcp/4001/p2p/{peer}").parse().unwrap();
+        let reference = OfflineBlobReference {
+            blob_id: Hash32([2; 32]),
+            encryption_key: [3; 32],
+            nonce_prefix: [4; 16],
+            retention_until_ms: 10_000,
+            encrypted_manifest_shard_count: 1,
+            providers: vec![OfflineBlobProvider { peer_id, multiaddr }],
+        };
+
+        let serialized = encode_offline_blob_reference(&reference).unwrap();
+        let protected = protect_secret(&serialized).unwrap();
+        assert_eq!(
+            decode_offline_blob_reference(&protected).unwrap(),
+            reference
+        );
+    }
+
+    #[test]
+    fn offline_blob_fetch_falls_back_to_the_next_confirmed_replica() {
+        use std::cell::Cell;
+
+        use asl_net::codec::{BlobOperation, BlobResponse, BlobStatus};
+
+        let providers = [0x11, 0x22].map(|seed| {
+            let peer = libp2p_identity::Keypair::generate_ed25519()
+                .public()
+                .to_peer_id();
+            let peer_id = PeerId::from_bytes(peer.to_bytes()).unwrap();
+            let multiaddr = format!("/ip4/8.8.8.{seed}/tcp/4001/p2p/{peer}")
+                .parse()
+                .unwrap();
+            OfflineBlobProvider { peer_id, multiaddr }
+        });
+        let reference = OfflineBlobReference {
+            blob_id: Hash32([9; 32]),
+            encryption_key: [3; 32],
+            nonce_prefix: [4; 16],
+            retention_until_ms: 10_000,
+            encrypted_manifest_shard_count: 1,
+            providers: providers.to_vec(),
+        };
+        let attempts = Cell::new(0);
+        let bytes = fetch_offline_blob_block(&reference, 4, 1, &|request| {
+            let WorkerRequest::OfflineBlob { provider, request } = request else {
+                panic!("expected an offline blob request")
+            };
+            assert_eq!(request.operation, BlobOperation::Fetch);
+            if provider == providers[0] {
+                attempts.set(attempts.get() + 1);
+                return Err(AslError::NotFound);
+            }
+            attempts.set(attempts.get() + 1);
+            Ok(WorkerReply::Blob(BlobResponse {
+                request_id: request.request_id,
+                status: BlobStatus::Data,
+                payload: b"ciphertext".to_vec(),
+            }))
+        })
+        .unwrap();
+
+        assert_eq!(attempts.get(), 2);
+        assert_eq!(bytes, b"ciphertext");
+    }
+
+    #[test]
     fn fetch_pending_waits_until_retry_time_then_retries_the_same_content() {
         let (mut source, agent, connection, request, content, root) = source();
         source.fetch = Some(PendingFetch {
@@ -827,7 +1251,7 @@ mod tests {
         source
             .ensure_manifest(root, content, None, None, 6_999, &|_| {
                 sends.set(sends.get() + 1);
-                Ok(Some(connection))
+                Ok(WorkerReply::Connection(Some(connection)))
             })
             .unwrap();
         assert_eq!(sends.get(), 0);
@@ -839,7 +1263,7 @@ mod tests {
                 };
                 assert_eq!(request.content_id, content);
                 assert_eq!(request.root_task_id, root);
-                Ok(Some(connection))
+                Ok(WorkerReply::Connection(Some(connection)))
             })
             .unwrap();
         assert_eq!(sends.get(), 1);
@@ -872,7 +1296,7 @@ mod tests {
         source
             .ensure_manifest(root, content, None, None, 12_000, &|_| {
                 sends.set(sends.get() + 1);
-                Ok(Some(connection))
+                Ok(WorkerReply::Connection(Some(connection)))
             })
             .unwrap();
         assert_eq!(sends.get(), 0);

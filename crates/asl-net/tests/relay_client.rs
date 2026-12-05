@@ -85,6 +85,8 @@ async fn next_reservation_after_recovery(
             | TransportEvent::DhtProviderObserved { .. }
             | TransportEvent::ProfilePublicationProgress { .. }
             | TransportEvent::MailboxRecordPut { .. }
+            | TransportEvent::BlobResponse { .. }
+            | TransportEvent::BlobRequestFailed { .. }
             | TransportEvent::PairingInviteRequest { .. }
             | TransportEvent::PairingExchangeResponse { .. }
             | TransportEvent::ReachabilityChanged(_)
@@ -168,6 +170,8 @@ async fn next_connected(
             | TransportEvent::DhtProviderObserved { .. }
             | TransportEvent::ProfilePublicationProgress { .. }
             | TransportEvent::MailboxRecordPut { .. }
+            | TransportEvent::BlobResponse { .. }
+            | TransportEvent::BlobRequestFailed { .. }
             | TransportEvent::PairingInviteRequest { .. }
             | TransportEvent::PairingExchangeResponse { .. }
             | TransportEvent::ReachabilityChanged(_)

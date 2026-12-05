@@ -794,6 +794,45 @@ fn group_browse_retention_zero_and_shortening_leave_the_mls_journal_intact() {
 }
 
 #[test]
+fn received_act_is_accepted_as_a_browsable_mls_application() {
+    let (fixture, mut store, version) = Fixture::new();
+    let now = crate::current_time_ms();
+    let tx = store.connection.transaction().unwrap();
+    let next = commit_candidate(
+        &tx,
+        MlsRoomUpdate {
+            local_id: &LOCAL,
+            wire_id: WIRE,
+            expected: version,
+            mls_epoch: version.mls_epoch,
+            sealed_snapshot: b"updated act",
+            members: std::slice::from_ref(&fixture.creator),
+            event: Some(MlsJournalEntry {
+                sender: &fixture.creator,
+                kind: MlsJournalKind::ReceivedApplication(Id128([0x5a; 16]), "act"),
+                ciphertext: b"received act",
+            }),
+        },
+        None,
+        now,
+    )
+    .unwrap();
+    tx.commit().unwrap();
+
+    let (kind, deadline): (Option<String>, Option<i64>) = store
+        .connection
+        .query_row(
+            "SELECT browse_kind,browse_expires_at_ms FROM group_events WHERE ciphertext=?1",
+            [b"received act".as_slice()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(kind.as_deref(), Some("act"));
+    assert!(deadline.is_some_and(|deadline| deadline > now));
+    assert_eq!(next.mls_epoch, version.mls_epoch);
+}
+
+#[test]
 fn upgrading_v20_preserves_which_group_events_were_visible() {
     let (f, store, _) = Fixture::new();
     let peer = peer_text(&f.creator);

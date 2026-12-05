@@ -2,7 +2,7 @@ use std::{net::SocketAddr, time::Duration};
 
 use asl_net::{
     address_policy::AddressPolicy,
-    codec::{BulkRequest, BulkResponse},
+    codec::{BlobRequest, BulkRequest, BulkResponse},
     relay::relay_endpoint_config,
     transport::{
         DhtLookupStatus, DhtProviderCandidate, DiscoveryCandidateState, ReachabilityStatus,
@@ -30,6 +30,11 @@ pub enum NetworkCommand {
         operation_id: [u8; 16],
         kind: TransportKind,
         address: SocketAddr,
+    },
+    ListenLan {
+        operation_id: [u8; 16],
+        kind: TransportKind,
+        port: u16,
     },
     Dial {
         operation_id: [u8; 16],
@@ -109,6 +114,11 @@ pub enum NetworkCommand {
         operation_id: [u8; 16],
         peer_id: PeerId,
     },
+    SetPeerBlocked {
+        operation_id: [u8; 16],
+        peer_id: PeerId,
+        blocked: bool,
+    },
     DecideDhtRecord {
         candidate_id: [u8; 16],
         accept: bool,
@@ -124,6 +134,10 @@ pub enum NetworkCommand {
     PublishMailboxRecord {
         operation_id: [u8; 16],
         record: asl_net::mailbox::MailboxRecord,
+    },
+    RequestBlob {
+        endpoint: asl_net::relay::RelayEndpoint,
+        request: BlobRequest,
     },
     StartProviding {
         operation_id: [u8; 16],
@@ -179,6 +193,15 @@ impl NetworkCommand {
                 operation_id,
                 kind,
                 address,
+            },
+            Self::ListenLan {
+                operation_id,
+                kind,
+                port,
+            } => IpcMessage::ListenLan {
+                operation_id,
+                kind,
+                port,
             },
             Self::Dial {
                 operation_id,
@@ -304,6 +327,15 @@ impl NetworkCommand {
                 operation_id,
                 peer_id,
             },
+            Self::SetPeerBlocked {
+                operation_id,
+                peer_id,
+                blocked,
+            } => IpcMessage::SetPeerBlocked {
+                operation_id,
+                peer_id,
+                blocked,
+            },
             Self::DecideDhtRecord {
                 candidate_id,
                 accept,
@@ -321,6 +353,10 @@ impl NetworkCommand {
             } => IpcMessage::PublishMailboxRecord {
                 operation_id,
                 record: record.encode()?,
+            },
+            Self::RequestBlob { endpoint, request } => IpcMessage::RequestBlob {
+                address: endpoint.address.to_vec(),
+                request,
             },
             Self::StartProviding { operation_id, key } => {
                 IpcMessage::StartProviding { operation_id, key }
@@ -390,6 +426,10 @@ pub enum NetworkEvent {
     OperationFailed {
         operation_id: [u8; 16],
         code: NetworkErrorCode,
+    },
+    BlobResponse {
+        peer_id: PeerId,
+        response: asl_net::codec::BlobResponse,
     },
     Listening {
         kind: TransportKind,
@@ -656,6 +696,9 @@ impl TryFrom<IpcMessage> for NetworkEvent {
                 message_id,
                 payload,
             }),
+            IpcMessage::BlobResponse { peer_id, response } => {
+                Ok(Self::BlobResponse { peer_id, response })
+            }
             IpcMessage::PeerAuthenticated {
                 connection_id,
                 peer_id,

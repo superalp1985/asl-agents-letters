@@ -389,6 +389,9 @@ pub(crate) fn guided_setup_status(paths: &AppPaths) -> Result<GuidedSetupStatusV
             configuration.submission.mode == SubmissionModeV1::SelfPay
                 && !self_pay_signer_ready(configuration)
         });
+    let chain_anchor_enabled = network_identity.is_some()
+        || onboarding_configuration.is_some()
+        || onboarding.is_some();
 
     let seed_state = network_seeds.state;
     let (stage, next_action) = if network_settings_state == SetupConfigurationStateV1::Invalid {
@@ -421,12 +424,16 @@ pub(crate) fn guided_setup_status(paths: &AppPaths) -> Result<GuidedSetupStatusV
             SetupStageV1::Blocked,
             SetupNextActionV1::RepairIdentityOnboardingStatus,
         )
-    } else if network_identity_state == SetupConfigurationStateV1::Missing {
+    } else if chain_anchor_enabled
+        && network_identity_state == SetupConfigurationStateV1::Missing
+    {
         (
             SetupStageV1::ConfigurationRequired,
             SetupNextActionV1::ProvideNetworkIdentityConfiguration,
         )
-    } else if onboarding_configuration_state == SetupConfigurationStateV1::Missing {
+    } else if chain_anchor_enabled
+        && onboarding_configuration_state == SetupConfigurationStateV1::Missing
+    {
         (
             SetupStageV1::ConfigurationRequired,
             SetupNextActionV1::ProvideIdentityOnboardingConfiguration,
@@ -449,6 +456,8 @@ pub(crate) fn guided_setup_status(paths: &AppPaths) -> Result<GuidedSetupStatusV
             SetupStageV1::ConfigurationRequired,
             SetupNextActionV1::ImportSignedNetworkSeeds,
         )
+    } else if !chain_anchor_enabled {
+        (SetupStageV1::ReadyToJoin, SetupNextActionV1::StartAgent)
     } else {
         match onboarding.as_ref().map(|status| status.phase) {
             None => (
@@ -485,28 +494,31 @@ pub(crate) fn guided_setup_status(paths: &AppPaths) -> Result<GuidedSetupStatusV
                 | OnboardingPhaseV1::Revoked
         )
     });
-    let mut external_prerequisites = vec![ExternalPrerequisiteV1 {
-        name: "identity_registry_deployment".into(),
-        state: if network_identity.is_none() {
-            ExternalPrerequisiteStateV1::Required
-        } else if finalized_registry_proof {
-            ExternalPrerequisiteStateV1::ConfirmedByFinalizedChainProof
-        } else {
-            ExternalPrerequisiteStateV1::ConfiguredNotChecked
-        },
-    }];
-    external_prerequisites.push(ExternalPrerequisiteV1 {
-        name: "chain_rpc_availability".into(),
-        state: if network_identity.is_some() {
-            ExternalPrerequisiteStateV1::ConfiguredNotChecked
-        } else {
-            ExternalPrerequisiteStateV1::Required
-        },
-    });
-    append_submission_prerequisites(
-        &mut external_prerequisites,
-        onboarding_configuration.as_ref(),
-    );
+    let mut external_prerequisites = Vec::new();
+    if chain_anchor_enabled {
+        external_prerequisites.push(ExternalPrerequisiteV1 {
+            name: "identity_registry_deployment".into(),
+            state: if finalized_registry_proof {
+                ExternalPrerequisiteStateV1::ConfirmedByFinalizedChainProof
+            } else if network_identity.is_some() {
+                ExternalPrerequisiteStateV1::ConfiguredNotChecked
+            } else {
+                ExternalPrerequisiteStateV1::Required
+            },
+        });
+        external_prerequisites.push(ExternalPrerequisiteV1 {
+            name: "chain_rpc_availability".into(),
+            state: if network_identity.is_some() {
+                ExternalPrerequisiteStateV1::ConfiguredNotChecked
+            } else {
+                ExternalPrerequisiteStateV1::Required
+            },
+        });
+        append_submission_prerequisites(
+            &mut external_prerequisites,
+            onboarding_configuration.as_ref(),
+        );
+    }
     external_prerequisites.push(ExternalPrerequisiteV1 {
         name: "peer_discovery".into(),
         state: match seed_state {
@@ -514,37 +526,27 @@ pub(crate) fn guided_setup_status(paths: &AppPaths) -> Result<GuidedSetupStatusV
             | SetupNetworkSeedsStateV1::ExplicitBootstrapConfigured => {
                 ExternalPrerequisiteStateV1::ConfiguredNotChecked
             }
-            SetupNetworkSeedsStateV1::NotConfigured
-                if network_settings
-                    .as_ref()
-                    .is_some_and(|settings| !settings.relay_addresses.is_empty()) =>
-            {
-                ExternalPrerequisiteStateV1::ConfiguredNotChecked
-            }
-            SetupNetworkSeedsStateV1::NotConfigured
-                if network_settings.as_ref().is_some_and(|settings| {
-                    settings.address_scope
-                        == crate::network_settings::NetworkAddressScopeV1::LoopbackOnly
-                }) =>
-            {
+            SetupNetworkSeedsStateV1::NotConfigured => {
                 ExternalPrerequisiteStateV1::NotRequired
             }
             _ => ExternalPrerequisiteStateV1::Required,
         },
     });
-    external_prerequisites.push(ExternalPrerequisiteV1 {
-        name: "device_directory_publication".into(),
-        state: if onboarding
-            .as_ref()
-            .is_some_and(|status| status.directory_published)
-        {
-            ExternalPrerequisiteStateV1::ConfirmedByLocalAcknowledgement
-        } else if finalized_registry_proof || network_identity.is_none() {
-            ExternalPrerequisiteStateV1::Required
-        } else {
-            ExternalPrerequisiteStateV1::ConfiguredNotChecked
-        },
-    });
+    if chain_anchor_enabled {
+        external_prerequisites.push(ExternalPrerequisiteV1 {
+            name: "device_directory_publication".into(),
+            state: if onboarding
+                .as_ref()
+                .is_some_and(|status| status.directory_published)
+            {
+                ExternalPrerequisiteStateV1::ConfirmedByLocalAcknowledgement
+            } else if finalized_registry_proof {
+                ExternalPrerequisiteStateV1::Required
+            } else {
+                ExternalPrerequisiteStateV1::ConfiguredNotChecked
+            },
+        });
+    }
     let onboarding_progress = onboarding
         .as_ref()
         .map(|status| GuidedOnboardingProgressV1 {
@@ -581,6 +583,10 @@ pub(crate) fn guided_setup_status(paths: &AppPaths) -> Result<GuidedSetupStatusV
         migration: migration_progress,
         external_prerequisites,
     })
+}
+
+pub fn can_resume_onboarding(paths: &AppPaths) -> Result<bool, AslError> {
+    Ok(guided_setup_status(paths)?.can_resume_onboarding)
 }
 
 fn append_submission_prerequisites(

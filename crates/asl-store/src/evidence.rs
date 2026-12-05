@@ -78,6 +78,58 @@ pub struct ContactEvidence {
 }
 
 impl Store {
+    pub fn record_pairing_trust_marker(
+        &mut self,
+        agent_id: AgentId,
+        peer_id: &PeerId,
+        marker: &str,
+        now_ms: u64,
+    ) -> Result<bool, AslError> {
+        if !matches!(marker, "tofu_first_seen" | "contact_paired")
+            || agent_id.0 == [0; 32]
+            || now_ms > i64::MAX as u64
+        {
+            return Err(AslError::InvalidMessage);
+        }
+        let agent = agent_text(agent_id);
+        let known_agent: bool = self
+            .connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM agents WHERE agent_id=?1)",
+                [&agent],
+                |row| row.get(0),
+            )
+            .map_err(database_error)?;
+        if !known_agent {
+            return Err(AslError::NotFound);
+        }
+        let peer = bs58::encode(peer_id.as_bytes()).into_string();
+        let mut dedupe = Vec::new();
+        dedupe.extend_from_slice(b"ASL-PAIRING-TRUST-v1\0");
+        dedupe.extend_from_slice(agent_id.as_bytes());
+        dedupe.extend_from_slice(peer_id.as_bytes());
+        dedupe.extend_from_slice(marker.as_bytes());
+        let dedupe_key = hex::encode(blake3::hash(&dedupe).as_bytes());
+        let event_id = hex::encode(rand::random::<[u8; 16]>());
+        let inserted = self
+            .connection
+            .execute(
+                "INSERT INTO trust_events(
+                    event_id,agent_id,dimension,outcome,proof_json,dedupe_key,created_at_ms
+                 ) VALUES (?1,?2,'evidence','positive',?3,?4,?5)
+                 ON CONFLICT(dedupe_key) DO NOTHING",
+                params![
+                    event_id,
+                    agent,
+                    format!("{{\"kind\":\"{marker}\",\"peer_id\":\"{peer}\"}}"),
+                    dedupe_key,
+                    now_ms as i64,
+                ],
+            )
+            .map_err(database_error)?;
+        Ok(inserted == 1)
+    }
+
     /// Persists a local observation. The evidence hash is a local reference,
     /// not a peer-supplied score or free-form explanation.
     pub fn record_trust_observation(

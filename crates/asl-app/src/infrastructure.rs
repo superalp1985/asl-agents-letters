@@ -30,6 +30,8 @@ pub struct InfrastructureConfigV1 {
     #[serde(default)]
     pub external_addresses: Vec<String>,
     pub relay: RelayServerConfigV1,
+    #[serde(default)]
+    pub blob_store: Option<BlobStoreConfigV1>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
@@ -43,6 +45,13 @@ pub struct RelayServerConfigV1 {
     pub max_circuits_per_peer: usize,
     pub max_circuit_seconds: u64,
     pub max_circuit_bytes: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct BlobStoreConfigV1 {
+    pub byte_quota: u64,
+    pub ttl_seconds: u64,
 }
 
 impl InfrastructureConfigV1 {
@@ -118,6 +127,10 @@ impl InfrastructureConfigV1 {
         self.data_root.join(&self.identity_file)
     }
 
+    pub fn blob_store_path(&self) -> PathBuf {
+        self.data_root.join("blobs")
+    }
+
     fn validate(&self) -> Result<(), AslError> {
         if self.schema_version != 1
             || !self.data_root.is_absolute()
@@ -136,6 +149,10 @@ impl InfrastructureConfigV1 {
             || self.listen.len() > 16
             || !self.relay.enabled
             || self.relay_limits().validate().is_err()
+            || self
+                .blob_store
+                .as_ref()
+                .is_some_and(|store| store.byte_quota == 0 || store.ttl_seconds == 0)
         {
             return Err(AslError::InvalidMessage);
         }
@@ -306,6 +323,31 @@ max_circuit_bytes = 134217728
         assert_eq!(config.listen_addresses().unwrap().len(), 2);
         assert_eq!(config.external_addresses().unwrap().len(), 2);
         assert_eq!(config.relay_limits(), RelayServerLimits::default());
+    }
+
+    #[test]
+    fn infrastructure_config_enables_persistent_blob_storage() {
+        let config = InfrastructureConfigV1::parse(&format!(
+            "{}\n[blob_store]\nbyte_quota = 1024\nttl_seconds = 60\n",
+            valid_config()
+        ))
+        .unwrap();
+        assert_eq!(
+            config.blob_store,
+            Some(BlobStoreConfigV1 {
+                byte_quota: 1024,
+                ttl_seconds: 60,
+            })
+        );
+        assert_eq!(config.blob_store_path(), config.data_root.join("blobs"));
+
+        assert!(
+            InfrastructureConfigV1::parse(&format!(
+                "{}\n[blob_store]\nbyte_quota = 0\nttl_seconds = 60\n",
+                valid_config()
+            ))
+            .is_err()
+        );
     }
 
     #[test]

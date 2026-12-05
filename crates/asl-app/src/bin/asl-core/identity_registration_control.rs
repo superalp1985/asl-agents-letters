@@ -127,10 +127,39 @@ pub(super) fn run(args: &[OsString]) -> Result<(), AslError> {
 }
 
 fn print_onboarding_status(paths: &AppPaths) -> Result<(), AslError> {
-    let status = identity_onboarding::status(paths)?.ok_or(AslError::NotFound)?;
+    let network_configured =
+        NetworkIdentityConfigurationV1::load(&paths.network_identity_configuration())?.is_some();
+    let Some(status) = identity_onboarding::status(paths)? else {
+        println!(
+            "{}",
+            serde_json::to_string(&json!({
+                "schema": "asl-identity-registration-status-v1",
+                "state": if network_configured { "not_registered" } else { "tofu" },
+                "admission_policy": "tofu",
+                "chain": {
+                    "configured": network_configured,
+                    "state": "not_registered"
+                },
+                "wallet_required": false,
+                "gas_required": false,
+                "mining_required": false
+            }))
+            .map_err(|_| AslError::InvalidMessage)?
+        );
+        return Ok(());
+    };
     println!(
         "{}",
-        serde_json::to_string(&status).map_err(|_| AslError::InvalidMessage)?
+        serde_json::to_string(&json!({
+            "schema": "asl-identity-registration-status-v1",
+            "state": status.phase,
+            "chain": {
+                "configured": network_configured,
+                "state": "registered"
+            },
+            "onboarding": status
+        }))
+        .map_err(|_| AslError::InvalidMessage)?
     );
     Ok(())
 }

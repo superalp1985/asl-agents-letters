@@ -13,5 +13,7 @@ Pixel product icon and agent mascot
 Fonts
 -----
 - UI base fonts: eframe/egui default fonts, supplied by the locked Rust dependency
+- Linux CJK fallback: Noto Sans CJK SC Regular OTF, version 2.004, from the notofonts/noto-cjk repository
+- Font source: https://github.com/notofonts/noto-cjk/tree/Sans2.004/Sans/OTF/SimplifiedChinese
+- Font license: SIL Open Font License 1.1, included as noto-cjk-ofl-1.1.txt and in client THIRD-PARTY.txt
 - Windows CJK fallback: installed Microsoft YaHei (msyh.ttc), loaded from the Windows Fonts directory when present
-- Font files are not copied into or redistributed by this repository; their owner-set license remains applicable

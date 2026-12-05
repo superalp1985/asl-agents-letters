@@ -61,6 +61,13 @@ pub fn allows_listen_ip(policy: AddressPolicy, address: IpAddr) -> bool {
     allows_ip(policy, address)
 }
 
+pub fn allows_lan_listen_ip(address: IpAddr) -> bool {
+    matches!(
+        classify_ip(address),
+        AddressClass::Private | AddressClass::LinkLocal
+    )
+}
+
 pub fn validate_multiaddr(
     policy: AddressPolicy,
     expected_peer: &PeerId,
@@ -328,6 +335,13 @@ mod tests {
         assert!(allows_ip(AddressPolicy::InternetOnly, public));
         assert!(allows_ip(AddressPolicy::Hybrid, private));
         assert!(allows_ip(AddressPolicy::Hybrid, public));
+        assert!(allows_lan_listen_ip(private));
+        assert!(allows_lan_listen_ip(IpAddr::V4(Ipv4Addr::new(
+            169, 254, 1, 10
+        ))));
+        assert!(allows_lan_listen_ip(IpAddr::V6("fc00::1".parse().unwrap())));
+        assert!(!allows_lan_listen_ip(public));
+        assert!(!allows_lan_listen_ip(loopback));
         assert!(!allows_listen_ip(
             AddressPolicy::LoopbackOnly,
             IpAddr::V4(Ipv4Addr::UNSPECIFIED)

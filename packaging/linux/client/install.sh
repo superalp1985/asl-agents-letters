@@ -127,9 +127,9 @@ case "$asl_home" in
 esac
 
 required=(
-  BUILD-INFO.json SHA256SUMS README.md LICENSE THIRD-PARTY.txt sbom.cdx.json
+  BUILD-INFO.json SHA256SUMS README.md CHANGELOG.md ACCEPTANCE-SELFTEST.md HEADLESS-A2A.md AGENT-PROMPT-UBUNTU-NETWORK-ACCEPTANCE.md CHAIN-IDENTITY-DEPLOYMENT-UBUNTU.md VERIFY-RELEASE.md LICENSE THIRD-PARTY.txt sbom.cdx.json
   MPL-SOURCES.zip APT-DEPENDENCIES.txt APT-PACKAGES.txt install-deps.sh
-  client-common.sh uninstall.sh upgrade.sh verify.sh release_archive.py
+  client-common.sh uninstall.sh upgrade.sh verify.sh verify-release.sh release_archive.py
   payload/bin/asl payload/bin/asl-core payload/bin/asl-net
   payload/bin/asl-worker payload/bin/asl-extractor payload/bin/asl-ui
   payload/bin/asl-launch.in payload/bin/asl-core-service.in
@@ -142,6 +142,35 @@ for required_file in "${required[@]}"; do
   [[ -f "$package_root/$required_file" && ! -L "$package_root/$required_file" ]] \
     || asl_client_die "Package member is missing or unsafe: $required_file"
 done
+network_asset_names=(
+  network-seeds.json
+  network-seeds.public-key.hex
+  network-settings-v1.json
+)
+identity_config_names=(
+  network-identity-v1.json
+  identity-onboarding-v1.json
+)
+network_asset_count=0
+for asset in "${network_asset_names[@]}"; do
+  if [[ -e "$package_root/payload/bin/assets/$asset" || -L "$package_root/payload/bin/assets/$asset" ]]; then
+    [[ -f "$package_root/payload/bin/assets/$asset" && ! -L "$package_root/payload/bin/assets/$asset" ]] \
+      || asl_client_die "Network asset is missing or unsafe: $asset"
+    network_asset_count=$((network_asset_count + 1))
+  fi
+done
+identity_config_count=0
+for asset in "${identity_config_names[@]}"; do
+  if [[ -e "$package_root/payload/bin/assets/$asset" || -L "$package_root/payload/bin/assets/$asset" ]]; then
+    [[ -f "$package_root/payload/bin/assets/$asset" && ! -L "$package_root/payload/bin/assets/$asset" ]] \
+      || asl_client_die "Identity config is missing or unsafe: $asset"
+    identity_config_count=$((identity_config_count + 1))
+  fi
+done
+[[ "$network_asset_count" -eq 0 || "$network_asset_count" -eq "${#network_asset_names[@]}" ]] \
+  || asl_client_die "Signed network assets must be installed as a complete set."
+[[ "$identity_config_count" -eq 0 || "$identity_config_count" -eq "${#identity_config_names[@]}" ]] \
+  || asl_client_die "Chain identity assets must be installed as a complete set."
 (
   cd "$package_root"
   sha256sum -c SHA256SUMS >/dev/null
@@ -173,8 +202,8 @@ mkdir -p "$asl_home"
 chmod 0700 "$asl_home"
 if (( initialize_profile )) && [[ ! -f "$asl_home/state/asl.sqlite3" ]]; then
   initialization_log="$(mktemp)"
-  if ! ASL_HOME="$asl_home" "$package_root/payload/bin/asl-core" \
-    --initialize-profile --json >"$initialization_log" 2>&1; then
+  if ! "$package_root/payload/bin/asl" \
+    setup --data-directory "$asl_home" --json >"$initialization_log" 2>&1; then
     cat "$initialization_log" >&2
     rm -f -- "$initialization_log"
     asl_client_die "ASL profile initialization failed for $asl_home"
@@ -189,12 +218,18 @@ version="$(
   python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["version"])' \
     "$package_root/BUILD-INFO.json"
 )"
-content_hash="$(
-  cd "$package_root/payload/bin"
-  sha256sum asl asl-core asl-net asl-worker asl-extractor asl-ui \
-    | sha256sum \
-    | awk '{print $1}'
-)"
+content_files=(asl asl-core asl-net asl-worker asl-extractor asl-ui)
+if (( network_asset_count )); then
+  for asset in "${network_asset_names[@]}"; do
+    content_files+=("assets/$asset")
+  done
+fi
+if (( identity_config_count )); then
+  for asset in "${identity_config_names[@]}"; do
+    content_files+=("assets/$asset")
+  done
+fi
+content_hash="$(cd "$package_root/payload/bin" && sha256sum "${content_files[@]}" | sha256sum | awk '{print $1}')"
 release_id="release-$version-${content_hash:0:16}"
 release_dir="$release_root/$release_id"
 current_path="$release_root/current"
@@ -246,8 +281,37 @@ else
   done
   install -m 0644 "$package_root/BUILD-INFO.json" "$release_dir/BUILD-INFO.json"
 fi
+if (( network_asset_count || identity_config_count )); then
+  install -d -m 0755 "$release_dir/bin/assets"
+fi
+if (( network_asset_count )); then
+  for asset in "${network_asset_names[@]}"; do
+    source_asset="$package_root/payload/bin/assets/$asset"
+    target_asset="$release_dir/bin/assets/$asset"
+    if [[ -e "$target_asset" || -L "$target_asset" ]]; then
+      [[ -f "$target_asset" && ! -L "$target_asset" ]] \
+        && cmp -s "$source_asset" "$target_asset" \
+        || asl_client_die "Existing release network asset differs from the verified package: $asset"
+    else
+      install -m 0644 "$source_asset" "$target_asset"
+    fi
+  done
+fi
+if (( identity_config_count )); then
+  for asset in "${identity_config_names[@]}"; do
+    source_asset="$package_root/payload/bin/assets/$asset"
+    target_asset="$release_dir/bin/assets/$asset"
+    if [[ -e "$target_asset" || -L "$target_asset" ]]; then
+      [[ -f "$target_asset" && ! -L "$target_asset" ]] \
+        && cmp -s "$source_asset" "$target_asset" \
+        || asl_client_die "Existing release identity config differs from the verified package: $asset"
+    else
+      install -m 0644 "$source_asset" "$target_asset"
+    fi
+  done
+fi
 
-for tool in install.sh uninstall.sh upgrade.sh verify.sh client-common.sh release_archive.py; do
+for tool in install.sh uninstall.sh upgrade.sh verify.sh verify-release.sh client-common.sh release_archive.py; do
   install -m 0755 "$package_root/$tool" "$tools_dir/$tool"
 done
 
@@ -335,7 +399,7 @@ fi
 doc_dir="$prefix/share/doc/asl"
 install -d -m 0755 "$doc_dir"
 for document in README.md LICENSE THIRD-PARTY.txt sbom.cdx.json MPL-SOURCES.zip \
-  BUILD-INFO.json APT-DEPENDENCIES.txt APT-PACKAGES.txt; do
+  BUILD-INFO.json APT-DEPENDENCIES.txt APT-PACKAGES.txt VERIFY-RELEASE.md; do
   install -m 0644 "$package_root/$document" "$doc_dir/$document"
 done
 install -m 0755 "$package_root/install-deps.sh" "$doc_dir/install-deps.sh"

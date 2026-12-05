@@ -33,9 +33,26 @@ mod retention_control;
 #[path = "asl-core/upload_control.rs"]
 mod upload_control;
 
+use std::path::PathBuf;
+
 fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let (home, args) = split_profile_argument(args);
+    if let Some(home) = home {
+        let home = PathBuf::from(home);
+        let home = asl_app::paths::canonicalize_existing_root(&home).unwrap_or(home);
+        // SAFETY: command-line processing happens before worker threads start.
+        unsafe { std::env::set_var("ASL_HOME", home) };
+    }
+    asl_app::logging::startup("core", serde_json::json!({"role": "core"}));
     let result = match args.as_slice() {
+        [flag] if flag == "--help" || flag == "-h" => {
+            println!(
+                "ASL Core {}\n\nUsage:\n  asl-core [--data-directory <dir>]\n  asl-core --initialize-profile [--json|--text]\n  asl-core --identity-registration <onboard|status|setup-status>\n  asl-core --migration <status|complete|export|import-new|...>\n  asl-core --network <enable|disable|start|stop|report|status|authorize|direct|...>\n  asl-core --contact-invites <create|create-pake|list|import|prompts|approve|reject|revoke>\n  asl-core --asl-role=net\n  asl-core --help\n\n--home is accepted as an alias for --data-directory. ASL_HOME remains the\ncanonical environment variable for child processes.",
+                env!("CARGO_PKG_VERSION")
+            );
+            Ok(())
+        }
         [flag] if flag == "--version" => {
             println!("{}", env!("CARGO_PKG_VERSION"));
             Ok(())
@@ -46,10 +63,44 @@ fn main() {
         [flag, output] if flag == "--initialize-profile" && output == "--text" => {
             asl_app::profile_setup::initialize_core_profile(false)
         }
+        [flag, network_identity, onboarding] if flag == "--validate-network-configuration" => {
+            use std::path::Path;
+            asl_app::profile_setup::validate_network_configuration_assets(
+                Path::new(network_identity),
+                Path::new(onboarding),
+            )
+        }
+        [flag, seed_file, public_key, network_id] if flag == "--validate-network-seeds" => (|| {
+            use std::{
+                fs,
+                path::Path,
+                time::{SystemTime, UNIX_EPOCH},
+            };
+            let public_key = public_key
+                .to_str()
+                .ok_or(asl_types::error::AslError::InvalidMessage)?;
+            let network_id = network_id
+                .to_str()
+                .ok_or(asl_types::error::AslError::InvalidMessage)?;
+            let bytes = fs::read(Path::new(seed_file))?;
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| asl_types::error::AslError::ExpiredMessage)?
+                .as_millis()
+                .try_into()
+                .map_err(|_| asl_types::error::AslError::InvalidMessage)?;
+            asl_app::network_settings::NetworkSettingsV1::validate_release_seed_set(
+                &bytes, public_key, network_id, now_ms,
+            )?;
+            println!("Signed network seeds match the runtime parser and release policy.");
+            Ok(())
+        })(
+        ),
         [flag] if flag == "--initialize-profile" => {
             asl_app::profile_setup::initialize_core_profile(false)
         }
         [] => asl_app::supervisor::run_from_environment(),
+        [flag] if flag == "--asl-role=net" => asl_app::ipc::run_net_child(),
         [flag, mode] if flag == "--direct-inbound" => mode
             .to_str()
             .ok_or(asl_types::error::AslError::InvalidMessage)
@@ -110,6 +161,37 @@ fn main() {
         [flag, key, mode] if flag == "--network" && key == "pause" => {
             network_control::set_pause(mode)
         }
+        [flag, key] if flag == "--network" && key == "enable" => {
+            (|| {
+                network_control::authorize(std::ffi::OsStr::new("on"), false)?;
+                network_control::set_pause(std::ffi::OsStr::new("off"))
+            })()
+        }
+        [flag, key] if flag == "--network" && key == "disable" => {
+            (|| {
+                network_control::set_pause(std::ffi::OsStr::new("on"))?;
+                network_control::authorize(std::ffi::OsStr::new("off"), false)
+            })()
+        }
+        [flag, key] if flag == "--network" && key == "start" => {
+            network_control::start()
+        }
+        [flag, key] if flag == "--network" && key == "stop" => {
+            network_control::stop()
+        }
+        [flag, key] if flag == "--network" && key == "report" => {
+            network_control::report()
+        }
+        [flag, key, mode] if flag == "--network" && key == "authorize" => {
+            network_control::authorize(mode, false)
+        }
+        [flag, key, mode, onboard] if flag == "--network" && key == "authorize" => {
+            if onboard != "--onboard" {
+                Err(asl_types::error::AslError::InvalidMessage)
+            } else {
+                network_control::authorize(mode, true)
+            }
+        }
         [flag, key, mode, profiles @ ..] if flag == "--network" && key == "direct" => {
             firewall_control::set_direct(mode, profiles)
         }
@@ -133,4 +215,24 @@ fn export_diagnostics(destination: &std::ffi::OsStr) -> Result<(), asl_types::er
         std::env::var_os("ASL_HOME").ok_or(asl_types::error::AslError::InvalidStorageRoot)?;
     let paths = asl_app::paths::AppPaths::open_existing(std::path::Path::new(&root))?;
     asl_app::diagnostics::export(&paths, std::path::Path::new(destination))
+}
+
+fn split_profile_argument(
+    mut args: Vec<std::ffi::OsString>,
+) -> (Option<std::ffi::OsString>, Vec<std::ffi::OsString>) {
+    let mut home = None;
+    let mut index = 0;
+    while index < args.len() {
+        let Some(flag) = args[index].to_str() else {
+            index += 1;
+            continue;
+        };
+        if matches!(flag, "--data-directory" | "--home") && index + 1 < args.len() {
+            home = Some(args.remove(index + 1));
+            args.remove(index);
+            continue;
+        }
+        index += 1;
+    }
+    (home, args)
 }

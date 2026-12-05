@@ -23,7 +23,7 @@ mod chunks;
 mod inline;
 mod runtime;
 pub use inline::InlineDownload;
-pub(crate) use runtime::{DownloadBridge, WorkerRequest};
+pub(crate) use runtime::{DownloadBridge, WorkerReply, WorkerRequest};
 pub use runtime::{
     DownloadEvent, DownloadJob, DownloadPort, DownloadRuntime, DownloadSelection, DownloadSource,
     DownloadTicket, download_channel,
@@ -172,6 +172,22 @@ impl LocalDownloads {
                 .map(DownloadStart::Started),
             None => self.broker.request_download(&request),
         }
+    }
+
+    pub fn set_offline_blob_reference(
+        &mut self,
+        transfer_id: &asl_types::task::TransferId,
+        protected_reference: &[u8],
+    ) -> Result<(), AslError> {
+        self.broker
+            .set_offline_blob_reference(transfer_id, protected_reference)
+    }
+
+    pub fn offline_blob_reference(
+        &self,
+        transfer_id: &asl_types::task::TransferId,
+    ) -> Result<Option<Vec<u8>>, AslError> {
+        self.broker.offline_blob_reference(transfer_id)
     }
 }
 

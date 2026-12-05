@@ -101,11 +101,23 @@ impl LocalDownloads {
     /// current verified leases again; no credentials are restored from disk.
     /// A local owner schedules one chunked transfer at a time.
     pub fn resume_chunks(&mut self, transfer: &TransferId) -> Result<(), AslError> {
+        self.resume_chunks_inner(transfer, false)
+    }
+
+    pub fn resume_offline_chunks(&mut self, transfer: &TransferId) -> Result<(), AslError> {
+        self.resume_chunks_inner(transfer, true)
+    }
+
+    fn resume_chunks_inner(
+        &mut self,
+        transfer: &TransferId,
+        offline: bool,
+    ) -> Result<(), AslError> {
         if self.chunks.is_some() {
             return Err(AslError::InvalidPolicyState);
         }
         let schedule = self.broker.schedule(transfer)?;
-        if schedule.manifest.file_size <= MAX_INLINE_BYTES {
+        if !offline && schedule.manifest.file_size <= MAX_INLINE_BYTES {
             return Err(AslError::InvalidPolicyState);
         }
         let manifest =

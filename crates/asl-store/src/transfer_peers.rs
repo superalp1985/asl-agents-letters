@@ -80,10 +80,14 @@ impl DeviceRegistration<'_> {
         let expires = integer(certificate.expires_at_ms)?;
         let now = integer(now_ms)?;
         let current: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM identity_registry_states r JOIN agents a USING(agent_id)
-             WHERE r.agent_id=?1 AND r.chain_id=?2 AND r.status='active' AND r.sequence=?3
-               AND r.controller_address=?4 AND r.state_commitment=?5
-               AND a.identity_state IN ('pending_anchor','verified'))",
+            "SELECT
+               EXISTS(SELECT 1 FROM identity_registry_states r JOIN agents a USING(agent_id)
+                 WHERE r.agent_id=?1 AND r.chain_id=?2 AND r.status='active' AND r.sequence=?3
+                   AND r.controller_address=?4 AND r.state_commitment=?5
+                   AND a.identity_state IN ('pending_anchor','verified'))
+               OR EXISTS(SELECT 1 FROM tofu_identity_bindings t JOIN agents a USING(agent_id)
+                 WHERE t.agent_id=?1 AND t.sequence=?3 AND t.controller_address=?4
+                   AND t.state_commitment=?5 AND a.identity_state='verified')",
             params![agent, integer(self.chain_id)?, integer(self.registry_sequence)?,
                 self.controller, self.directory_commitment],
             |r| r.get(0),

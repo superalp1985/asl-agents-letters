@@ -9,7 +9,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use asl_store::dashboard::{Dashboard, GroupRow};
+use asl_store::dashboard::{Dashboard, GroupRow, NodeRow};
 use eframe::egui::{self, RichText, Ui};
 pub(super) use remote_avatars::RemoteAvatars;
 
@@ -250,24 +250,16 @@ impl Page {
                     remote_avatars.show(ui, data, now, *actions_enabled, *language, action);
                     ui.separator();
                     empty_glyph(ui, data.nodes.is_empty(), Glyph::EmptyNode);
-                    table(
+                    node_table(
                         ui,
-                        [
-                            "AgentId",
-                            ui_text(*language, "设备 PeerId", "Device PeerId"),
-                            ui_text(*language, "已记录的身份状态", "Identity state"),
-                            ui_text(*language, "最近见过", "Last seen"),
-                        ],
-                        [2.0, 2.0, 1.5, 1.0],
-                        &data.nodes,
-                        ui_text(*language, "暂无节点记录", "No node records"),
-                        |row| {
-                            [
-                                row.agent_id.clone(),
-                                row.peer_id.clone(),
-                                text(&row.identity_state, *language).into(),
-                                age(row.last_seen_ms, now, *language),
-                            ]
+                        NodeTableContext {
+                            rows: &data.nodes,
+                            empty: ui_text(*language, "暂无节点记录", "No node records"),
+                            network_config,
+                            language: *language,
+                            actions_enabled: *actions_enabled,
+                            action,
+                            now,
                         },
                     );
                 }
@@ -2441,6 +2433,111 @@ fn table<T, const N: usize>(
                 gap,
                 false,
             );
+            ui.separator();
+        }
+    });
+}
+
+struct NodeTableContext<'a> {
+    rows: &'a [NodeRow],
+    empty: &'a str,
+    network_config:
+        &'a Result<asl_app::network_settings::NetworkSettingsV1, asl_types::error::AslError>,
+    language: Language,
+    actions_enabled: bool,
+    action: &'a mut Option<LocalAction>,
+    now: i64,
+}
+
+fn node_table(ui: &mut Ui, context: NodeTableContext<'_>) {
+    let NodeTableContext {
+        rows,
+        empty,
+        network_config,
+        language,
+        actions_enabled,
+        action,
+        now,
+    } = context;
+    if rows.is_empty() {
+        ui.label(RichText::new(empty).color(MUTED));
+        return;
+    }
+    let blocked = network_config
+        .as_ref()
+        .map(|settings| settings.disconnected_peers.as_slice())
+        .unwrap_or_default();
+    let can_manage = network_config
+        .as_ref()
+        .is_ok_and(|settings| settings.auto_connect_authorized);
+    let widths = [210.0_f32, 260.0, 145.0, 105.0, 190.0];
+    let gap = 8.0;
+    egui::ScrollArea::horizontal().show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for (width, header) in widths.into_iter().zip([
+                "AgentId",
+                ui_text(language, "设备 PeerId", "Device PeerId"),
+                ui_text(language, "身份状态", "Identity state"),
+                ui_text(language, "最近见过", "Last seen"),
+                ui_text(language, "连接控制", "Connection"),
+            ]) {
+                ui.add_sized(
+                    [width, 22.0],
+                    egui::Label::new(RichText::new(header).strong().color(MUTED)).truncate(),
+                );
+            }
+        });
+        ui.separator();
+        for row in rows {
+            let disconnected = blocked.iter().any(|peer| peer == &row.peer_id);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                ui.add_sized(
+                    [widths[0], 24.0],
+                    egui::Label::new(row.agent_id.as_str()).truncate(),
+                )
+                .on_hover_text(&row.agent_id);
+                ui.add_sized(
+                    [widths[1], 24.0],
+                    egui::Label::new(row.peer_id.as_str()).truncate(),
+                )
+                .on_hover_text(&row.peer_id);
+                ui.add_sized(
+                    [widths[2], 24.0],
+                    egui::Label::new(text(&row.identity_state, language)).truncate(),
+                );
+                ui.add_sized(
+                    [widths[3], 24.0],
+                    egui::Label::new(age(row.last_seen_ms, now, language)).truncate(),
+                );
+                let button = if disconnected {
+                    ui_text(language, "允许重连", "Allow reconnect")
+                } else {
+                    ui_text(language, "断开并停止重连", "Disconnect and stop reconnecting")
+                };
+                if ui
+                    .add_enabled(
+                        can_manage && actions_enabled && action.is_none(),
+                        egui::Button::new(button),
+                    )
+                    .on_hover_text(ui_text(
+                        language,
+                        "只作用于本机连接，不撤销好友或群成员权限。",
+                        "Applies only to this device's connection; contact and group permissions remain unchanged.",
+                    ))
+                    .clicked()
+                {
+                    *action = Some(LocalAction::new(
+                        "network",
+                        [
+                            "peer".into(),
+                            (if disconnected { "reconnect" } else { "disconnect" }).into(),
+                            row.peer_id.clone().into(),
+                        ],
+                    ));
+                }
+            });
             ui.separator();
         }
     });

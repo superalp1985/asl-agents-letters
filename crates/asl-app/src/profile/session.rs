@@ -11,7 +11,7 @@ use crate::chain::{ChainError, DurableIdentityResolver, IdentityResolver, Regist
 use asl_net::transport::{AuthenticatedPeer, LocalConnectionId, LocalTransport, RequestToken};
 use rand::{TryRng, rngs::SysRng};
 
-use super::{RecordHistory, VerifiedRecord, resolve_active, verify_record};
+use super::{RecordHistory, TofuIdentityResolver, VerifiedRecord, resolve_active, verify_record};
 
 enum State {
     AwaitingHello,
@@ -138,6 +138,43 @@ impl DeviceSession {
         self.consume_hello_attempt()?;
         self.verify_hello(hello, signed_directory, history, resolver, now_ms)
             .map(drop)
+    }
+
+    pub fn accept_tofu_hello(
+        &mut self,
+        hello: &Hello,
+        signed_directory: &[u8],
+        history: &mut RecordHistory,
+        resolver: &mut TofuIdentityResolver,
+        now_ms: u64,
+    ) -> Result<VerifiedRecord, AslError> {
+        self.consume_hello_attempt()?;
+        self.check_hello(hello, now_ms)?;
+        let verified = resolver.admit_directory(
+            signed_directory,
+            Some(hello.agent_id),
+            None,
+            now_ms,
+        )?;
+        let RecordPayload::DeviceDirectory(directory) = &verified.signed().record.payload else {
+            return Err(AslError::InvalidDeviceCertificate);
+        };
+        if !directory.devices.contains(&hello.device_certificate) {
+            return Err(AslError::InvalidDeviceCertificate);
+        }
+        history.observe(&verified)?;
+        self.state = State::Admitted {
+            agent: hello.agent_id,
+            registry: verified.registry_state,
+            directory_hash: blake3::hash(verified.bytes()),
+            expires_at_ms: verified
+                .signed()
+                .record
+                .expires_at_ms
+                .min(hello.device_certificate.expires_at_ms),
+            last_checked_ms: now_ms,
+        };
+        Ok(verified)
     }
 
     /// Starts exactly one proof exchange, using a checkpoint and request ID

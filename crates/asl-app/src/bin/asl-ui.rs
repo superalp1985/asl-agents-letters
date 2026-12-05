@@ -10,6 +10,24 @@ use std::{ffi::OsString, path::PathBuf};
 #[cfg(any(windows, target_os = "linux"))]
 fn main() -> eframe::Result {
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    if matches!(args.as_slice(), [flag] if flag == "--version" || flag == "-V") {
+        let build = asl_app::operator::version_report();
+        println!(
+            "ASL UI {} git={} source_dirty={}",
+            build["version"].as_str().unwrap_or(env!("CARGO_PKG_VERSION")),
+            build["git_commit"],
+            build["source_dirty"]
+        );
+        return Ok(());
+    }
+    if matches!(args.as_slice(), [flag] if flag == "--help" || flag == "-h") {
+        println!(
+            "ASL UI {}\n\nUsage:\n  asl-ui --home <absolute-dir>\n  asl-ui --data-directory <absolute-dir>\n  asl-ui --version",
+            env!("CARGO_PKG_VERSION")
+        );
+        return Ok(());
+    }
+    asl_app::logging::startup("ui", serde_json::json!({"role": "desktop-ui"}));
     ui::run(data_home(&args, std::env::var_os("ASL_HOME")))
 }
 
@@ -19,7 +37,12 @@ fn data_home(args: &[OsString], configured_home: Option<OsString>) -> Option<Pat
         [] => configured_home
             .filter(|home| !home.is_empty())
             .map(Into::into),
-        [flag, home] if flag == "--home" && !home.is_empty() => Some(home.into()),
+        [flag, home]
+            if matches!(flag.to_str(), Some("--home" | "--data-directory"))
+                && !home.is_empty() =>
+        {
+            Some(home.into())
+        }
         _ => None,
     }
 }
@@ -49,6 +72,13 @@ mod tests {
         assert_eq!(data_home(&[], None), None);
         assert_eq!(data_home(&[], Some(OsString::new())), None);
         assert_eq!(data_home(&["--home".into()], Some(configured)), None);
+        assert_eq!(
+            data_home(
+                &["--data-directory".into(), r"F:\profile".into()],
+                Some(r"E:\profile".into())
+            ),
+            Some(PathBuf::from(r"F:\profile"))
+        );
     }
 
     #[test]

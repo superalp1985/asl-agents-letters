@@ -53,7 +53,8 @@ impl LocalPipeServer {
     }
 
     fn bind_endpoint(root: &Path, recovery: bool) -> Result<Self, AslError> {
-        let root = pin_directory(root)?;
+        let root = crate::paths::canonicalize_existing_local_path(root)?;
+        let root = pin_directory(&root)?;
         let sid = process_user_sid()?;
         let descriptor = private_descriptor(&sid)?;
         let mut attributes = SECURITY_ATTRIBUTES {
@@ -127,7 +128,8 @@ pub fn connect_recovery_pipe(root: &Path) -> Result<NamedPipeClient, AslError> {
 }
 
 fn connect_endpoint(root: &Path, recovery: bool) -> Result<NamedPipeClient, AslError> {
-    let root = pin_directory(root)?;
+    let root = crate::paths::canonicalize_existing_local_path(root)?;
+    let root = pin_directory(&root)?;
     let sid = process_user_sid()?;
     let name = HSTRING::from(endpoint_name(root.identity(), &sid, recovery));
     let handle = unsafe {

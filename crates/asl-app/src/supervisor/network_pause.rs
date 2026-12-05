@@ -3,12 +3,51 @@ use asl_store::network_privacy::NetworkRuntimeState;
 use asl_types::error::AslError;
 
 use super::{
-    AdmittedNetworkEvent, DeviceIdentity, NetRuntime, NetworkCommand, NetworkEvent,
-    NetworkSettingsV1, PendingDisconnects, STARTUP_TIMEOUT, SandboxLauncher, Supervisor, pairing,
-    unix_time_ms,
+    AdmittedNetworkEvent, DeviceIdentity, NetRuntime, NetworkAdmissionStatus, NetworkCommand,
+    NetworkEvent, NetworkSettingsV1, PendingDisconnects, STARTUP_TIMEOUT, SandboxLauncher,
+    Supervisor, pairing, unix_time_ms,
 };
+use crate::paths::AppPaths;
 
 impl Supervisor {
+    pub(super) fn request_offline_blob(
+        &mut self,
+        endpoint: &asl_net::relay::RelayEndpoint,
+        request: asl_net::codec::BlobRequest,
+    ) -> Result<asl_net::codec::BlobResponse, AslError> {
+        let request_id = request.request_id.0;
+        let expected_peer = asl_types::ids::PeerId::from_bytes(endpoint.peer_id.to_bytes())
+            .map_err(|_| AslError::InvalidIdentity)?;
+        let trusted_storage = self
+            .network_settings
+            .storage_addresses
+            .iter()
+            .any(|address| {
+                asl_net::relay::relay_endpoint_config(address)
+                    .ok()
+                    .and_then(|bytes| asl_net::relay::parse_relay_endpoint_bytes(bytes).ok())
+                    .and_then(|address| asl_net::relay::parse_relay_endpoint(&address).ok())
+                    .is_some_and(|trusted| trusted == *endpoint)
+            });
+        if !trusted_storage {
+            return Err(AslError::PolicyDenied);
+        }
+        let command = NetworkCommand::RequestBlob {
+            endpoint: endpoint.clone(),
+            request,
+        };
+        if !self.net.try_send(&command.into_ipc()?)? {
+            return Err(AslError::SandboxUnavailable);
+        }
+        let (peer_id, response) = self
+            .net
+            .wait_for_blob_response(request_id, STARTUP_TIMEOUT)?;
+        if peer_id != expected_peer || response.request_id.0 != request_id {
+            return Err(AslError::InvalidIdentity);
+        }
+        Ok(response)
+    }
+
     pub(super) fn sync_network_pause(
         &mut self,
         start_net: impl FnOnce(
@@ -19,7 +58,47 @@ impl Supervisor {
         ) -> Result<NetRuntime, AslError>,
         handler: &mut impl FnMut(&mut Self, AdmittedNetworkEvent) -> Result<(), AslError>,
     ) -> Result<bool, AslError> {
-        let paused = self.network_report.pause_requested()?;
+        let persisted = self.load_network_settings()?;
+        let authorization_granted =
+            !self.network_settings.auto_connect_authorized && persisted.auto_connect_authorized;
+        let mut settings = if authorization_granted {
+            persisted.clone()
+        } else {
+            self.network_settings.clone()
+        };
+        settings.auto_connect_authorized = persisted.auto_connect_authorized;
+        settings.disconnected_peers = persisted.disconnected_peers;
+        let paused = !settings.auto_connect_authorized || self.network_report.pause_requested()?;
+        if !paused
+            && self.network_report.runtime() == NetworkRuntimeState::Running
+            && self.network_settings.disconnected_peers != settings.disconnected_peers
+        {
+            let previous = self
+                .network_settings
+                .disconnected_peers
+                .iter()
+                .collect::<std::collections::HashSet<_>>();
+            let current = settings
+                .disconnected_peers
+                .iter()
+                .collect::<std::collections::HashSet<_>>();
+            for peer_text in current.symmetric_difference(&previous) {
+                let peer_id = asl_types::ids::PeerId::from_bytes(
+                    bs58::decode(peer_text.as_str())
+                        .into_vec()
+                        .map_err(|_| AslError::InvalidIdentity)?,
+                )
+                .map_err(|_| AslError::InvalidIdentity)?;
+                let blocked = current.contains(peer_text);
+                self.net
+                    .send_startup_operation(|operation_id| NetworkCommand::SetPeerBlocked {
+                        operation_id,
+                        peer_id,
+                        blocked,
+                    })?;
+            }
+        }
+        self.network_settings = settings;
         match (paused, self.network_report.runtime()) {
             (true, NetworkRuntimeState::Running) => {
                 self.net.stop_for_pause()?;
@@ -53,25 +132,48 @@ impl Supervisor {
             (true, NetworkRuntimeState::ResumeFailed) => {
                 self.network_report.set_runtime(NetworkRuntimeState::Paused);
             }
-            (false, NetworkRuntimeState::Paused) => match self.restart_net(start_net) {
-                Ok(net) => {
-                    self.net = net;
-                    self.reload_dht_restore()?;
-                    self.pump_dht_restore()?;
-                    self.resource_providers.reset_resource_providers();
-                    self.network_report
-                        .set_runtime(NetworkRuntimeState::Running);
-                    return Ok(true);
+            (false, NetworkRuntimeState::Paused) => {
+                if self.network_admission_status != NetworkAdmissionStatus::Active {
+                    self.reload_network_admission()?;
                 }
-                Err(error) => {
-                    eprintln!("ASL peer network resume failed: {error}");
-                    self.network_report
-                        .set_runtime(NetworkRuntimeState::ResumeFailed);
+                match self.restart_net(start_net) {
+                    Ok(net) => {
+                        self.net = net;
+                        self.reload_dht_restore()?;
+                        self.pump_dht_restore()?;
+                        self.resource_providers.reset_resource_providers();
+                        self.network_report
+                            .set_runtime(NetworkRuntimeState::Running);
+                        return Ok(true);
+                    }
+                    Err(error) => {
+                        eprintln!("ASL peer network resume failed: {error}");
+                        self.network_report
+                            .set_runtime(NetworkRuntimeState::ResumeFailed);
+                    }
                 }
-            },
+            }
             _ => {}
         }
         Ok(false)
+    }
+
+    fn reload_network_admission(&mut self) -> Result<(), AslError> {
+        let paths = AppPaths::open_existing(&self.home)?;
+        let admission = super::load_network_admission(
+            &paths,
+            &self.agent_identity,
+            self.device_peer_id.clone(),
+        )?;
+        self.admission = admission.admission;
+        self.chain_refresh = admission.refresh_worker;
+        self.directory_reader = self
+            .chain_refresh
+            .as_ref()
+            .map(|_| super::directory::DirectoryReader::spawn(paths.signed_device_directory()))
+            .transpose()?;
+        self.set_network_admission_status(admission.status);
+        Ok(())
     }
 
     fn restart_net(
@@ -95,6 +197,29 @@ impl Supervisor {
         )?;
         net.apply_settings(&self.network_settings)?;
         Ok(net)
+    }
+
+    fn load_network_settings(&self) -> Result<NetworkSettingsV1, AslError> {
+        let paths = AppPaths::open_existing(&self.home)?;
+        let packaged_directory = self
+            .launcher
+            .directory()
+            .ok_or(AslError::SandboxUnavailable)?;
+        let mut settings = NetworkSettingsV1::load_with_packaged_seed_trust(
+            &paths.network_settings_configuration(),
+            &packaged_directory
+                .join("assets")
+                .join("network-settings-v1.json"),
+        )?;
+        let packaged_seeds = packaged_directory.join("assets").join("network-seeds.json");
+        let profile_seeds = paths.network_seeds();
+        let seeds = if profile_seeds.try_exists()? {
+            &profile_seeds
+        } else {
+            &packaged_seeds
+        };
+        settings.apply_packaged_bootstrap(seeds, unix_time_ms()?)?;
+        settings.with_relay_only_override(self.network_report.store().force_relay_only()?)
     }
 }
 
@@ -120,19 +245,29 @@ impl NetRuntime {
             policy: settings.address_policy(),
         })?;
 
-        for address in &settings.bootstrap_multiaddrs {
-            let (peer_id, kind, socket) =
-                asl_net::transport::parse_bootstrap_multiaddr(address, settings.address_policy())
-                    .map_err(|_| AslError::InvalidIdentity)?;
-            self.send_startup_operation(|operation_id| NetworkCommand::Dial {
+        for peer_text in &settings.disconnected_peers {
+            let peer_id = asl_types::ids::PeerId::from_bytes(
+                bs58::decode(peer_text)
+                    .into_vec()
+                    .map_err(|_| AslError::InvalidIdentity)?,
+            )
+            .map_err(|_| AslError::InvalidIdentity)?;
+            self.send_startup_operation(|operation_id| NetworkCommand::SetPeerBlocked {
                 operation_id,
-                kind,
-                address: socket,
                 peer_id,
+                blocked: true,
             })?;
         }
 
         for address in &settings.relay_addresses {
+            let address = asl_net::relay::relay_endpoint_config(address)?;
+            self.send_startup_operation(|operation_id| NetworkCommand::ReserveRelay {
+                operation_id,
+                address: address.clone(),
+            })?;
+        }
+
+        for address in &settings.storage_addresses {
             let address = asl_net::relay::relay_endpoint_config(address)?;
             self.send_startup_operation(|operation_id| NetworkCommand::ReserveRelay {
                 operation_id,
@@ -145,12 +280,35 @@ impl NetRuntime {
                 (TransportKind::Tcp, settings.tcp_port),
                 (TransportKind::Quic, settings.quic_port),
             ] {
-                self.send_startup_operation(|operation_id| NetworkCommand::Listen {
-                    operation_id,
-                    kind,
-                    address: settings.listener_address(port),
-                })?;
+                if settings.address_scope
+                    == crate::network_settings::NetworkAddressScopeV1::LanOnly
+                {
+                    self.send_startup_operation(|operation_id| NetworkCommand::ListenLan {
+                        operation_id,
+                        kind,
+                        port,
+                    })?;
+                } else {
+                    self.send_startup_operation(|operation_id| NetworkCommand::Listen {
+                        operation_id,
+                        kind,
+                        address: settings.listener_address(port),
+                    })?;
+                }
             }
+        }
+        // Peer dials must run after listeners are active. Starting both peers
+        // together otherwise produces one-shot connection-refused failures.
+        for address in &settings.bootstrap_multiaddrs {
+            let (peer_id, kind, socket) =
+                asl_net::transport::parse_bootstrap_multiaddr(address, settings.address_policy())
+                    .map_err(|_| AslError::InvalidIdentity)?;
+            self.send_startup_operation(|operation_id| NetworkCommand::Dial {
+                operation_id,
+                kind,
+                address: socket,
+                peer_id,
+            })?;
         }
         Ok(())
     }
@@ -220,7 +378,11 @@ mod tests {
         let paths = AppPaths::open(fixture.path()).unwrap();
         let config = paths.network_settings_configuration();
         let settings = NetworkSettingsV1 {
+            address_scope: crate::network_settings::NetworkAddressScopeV1::LoopbackOnly,
             listen_on_interfaces: true,
+            tcp_port: 0,
+            quic_port: 0,
+            auto_connect_authorized: true,
             ..NetworkSettingsV1::default()
         };
         fs::write(&config, serde_json::to_vec(&settings).unwrap()).unwrap();
@@ -303,5 +465,30 @@ mod tests {
         assert!(listen_address(&mut supervisor).ip().is_loopback());
         assert_eq!(supervisor.device_peer_id, local_peer);
         supervisor.ping_net().unwrap();
+    }
+
+    #[test]
+    fn first_start_does_not_start_net_before_application_access_authorization() {
+        let fixture = Fixture::new();
+        let paths = AppPaths::open(fixture.path()).unwrap();
+        let database = paths.state().join("asl.sqlite3");
+        let exe = env::current_exe().unwrap();
+        let launcher = SandboxLauncher::new(exe.clone(), exe.clone(), exe).unwrap();
+
+        let supervisor = Supervisor::start_with_net(paths, launcher, |_, _, _, _| {
+            panic!("Net must not start before application-level authorization")
+        })
+        .unwrap();
+
+        assert!(!supervisor.network_settings.auto_connect_authorized);
+        assert!(!supervisor.net.is_running());
+        assert_eq!(
+            Dashboard::load(&database)
+                .unwrap()
+                .network_report
+                .unwrap()
+                .runtime,
+            NetworkRuntimeState::Paused
+        );
     }
 }

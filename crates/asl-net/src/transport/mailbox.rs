@@ -87,7 +87,7 @@ fn unix_time_millis() -> io::Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use libp2p::{Multiaddr, identity::Keypair};
+    use libp2p::{Multiaddr, identity::Keypair, kad};
 
     use super::super::TransportKind;
 
@@ -132,6 +132,11 @@ mod tests {
     async fn mailbox_record_put_and_raw_get_use_the_existing_dht_candidate_path() {
         let mut source = LocalTransport::new(Keypair::generate_ed25519()).unwrap();
         let mut receiver = LocalTransport::new(Keypair::generate_ed25519()).unwrap();
+        receiver
+            .swarm
+            .behaviour_mut()
+            .dht
+            .set_mode(Some(kad::Mode::Server));
         receiver
             .listen(TransportKind::Tcp, "127.0.0.1:0".parse().unwrap())
             .unwrap();

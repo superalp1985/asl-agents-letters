@@ -67,7 +67,10 @@ function Assert-PortableRoot {
 }
 
 function Get-PortablePackageMembers {
-    param([switch]$IncludeNetworkSeeds)
+    param(
+        [switch]$IncludeNetworkSeeds,
+        [switch]$IncludeIdentityConfigs
+    )
 
     $members = @(
         'asl.exe', 'asl-core.exe', 'asl-net.exe', 'asl-worker.exe', 'asl-extractor.exe', 'asl-ui.exe',
@@ -79,13 +82,20 @@ function Get-PortablePackageMembers {
     if ($IncludeNetworkSeeds) {
         $members += @(
             'assets/network-seeds.json',
-            'assets/network-seeds.public-key.hex'
+            'assets/network-seeds.public-key.hex',
+            'assets/network-settings-v1.json'
+        )
+    }
+    if ($IncludeIdentityConfigs) {
+        $members += @(
+            'assets/network-identity-v1.json',
+            'assets/identity-onboarding-v1.json'
         )
     }
     return $members
 }
 
-function Get-PortableLayoutVersion { 'asl-windows-layout-v4' }
+function Get-PortableLayoutVersion { 'asl-windows-layout-v5' }
 
 function Assert-PortableLayoutVersion {
     param([string]$Root)
@@ -129,17 +139,30 @@ function Assert-PortablePackageArchive {
     $InputStream.Position = 0
     $archive = [IO.Compression.ZipArchive]::new($InputStream, 'Read', $true)
     try {
-        $seedMembers = @('assets/network-seeds.json', 'assets/network-seeds.public-key.hex')
+        $seedMembers = @(
+            'assets/network-seeds.json',
+            'assets/network-seeds.public-key.hex',
+            'assets/network-settings-v1.json'
+        )
+        $identityMembers = @(
+            'assets/network-identity-v1.json',
+            'assets/identity-onboarding-v1.json'
+        )
         $archiveNames = @($archive.Entries | ForEach-Object FullName)
         $presentSeedMembers = @($seedMembers | Where-Object { $archiveNames -ccontains $_ })
+        $presentIdentityMembers = @($identityMembers | Where-Object { $archiveNames -ccontains $_ })
         if ($presentSeedMembers.Count -ne 0 -and $presentSeedMembers.Count -ne $seedMembers.Count) {
             throw 'The package contains an incomplete network-seed asset set.'
         }
-        $files = if ($presentSeedMembers.Count -eq $seedMembers.Count) {
-            @(Get-PortablePackageMembers -IncludeNetworkSeeds)
-        } else {
-            @(Get-PortablePackageMembers)
+        if ($presentIdentityMembers.Count -ne 0 -and $presentIdentityMembers.Count -ne $identityMembers.Count) {
+            throw 'The package contains an incomplete chain identity asset set.'
         }
+        $includeSeeds = $presentSeedMembers.Count -eq $seedMembers.Count
+        $includeIdentity = $presentIdentityMembers.Count -eq $identityMembers.Count
+        $hasAssets = $includeSeeds -or $includeIdentity
+        $files = @(Get-PortablePackageMembers `
+            -IncludeNetworkSeeds:$includeSeeds `
+            -IncludeIdentityConfigs:$includeIdentity)
         $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
         $entries = [Collections.Generic.Dictionary[string, object]]::new(
             [StringComparer]::Ordinal
@@ -149,7 +172,7 @@ function Assert-PortablePackageArchive {
         foreach ($entry in $archive.Entries) {
             if ($entry.FullName.EndsWith('/', [StringComparison]::Ordinal)) {
                 if ($directorySeen -or $entry.FullName -cne 'assets/' -or
-                    $presentSeedMembers.Count -ne $seedMembers.Count) {
+                    -not $hasAssets) {
                     throw "Unexpected package directory entry: $($entry.FullName)"
                 }
                 $directorySeen = $true
@@ -205,6 +228,72 @@ function Assert-PortablePackageArchive {
             }
         }
 
+        if ($includeSeeds) {
+            try {
+                $seedEnvelopeBytes = Read-PortableArchiveEntryBytes `
+                    -Entry $entries['assets/network-seeds.json'] `
+                    -MaximumBytes 16KB
+                $seedKeyBytes = Read-PortableArchiveEntryBytes `
+                    -Entry $entries['assets/network-seeds.public-key.hex'] `
+                    -MaximumBytes 128
+                $networkSettingsBytes = Read-PortableArchiveEntryBytes `
+                    -Entry $entries['assets/network-settings-v1.json'] `
+                    -MaximumBytes 16KB
+                $seedEnvelope = [Text.UTF8Encoding]::new($false, $true).GetString($seedEnvelopeBytes) |
+                    ConvertFrom-Json -AsHashtable
+                $networkSettings = [Text.UTF8Encoding]::new($false, $true).GetString($networkSettingsBytes) |
+                    ConvertFrom-Json -AsHashtable
+                $seedPublicKey = [Text.Encoding]::ASCII.GetString($seedKeyBytes).Trim()
+            }
+            catch {
+                throw 'The packaged network seed assets are malformed.'
+            }
+            if ($seedPublicKey -notmatch '^(?:0x)?[0-9a-fA-F]{64}$') {
+                throw 'The packaged network seed public key is invalid.'
+            }
+            $seedPublicKey = $seedPublicKey -replace '^0x', ''
+            if ($networkSettings.version -ne 1 -or
+                $networkSettings.address_scope -cne 'hybrid' -or
+                $networkSettings.listen_on_interfaces -ne $true -or
+                $networkSettings.tcp_port -ne 4001 -or
+                $networkSettings.quic_port -ne 4002 -or
+                $networkSettings.auto_connect_authorized -ne $false -or
+                @($networkSettings.disconnected_peers).Count -ne 0 -or
+                @($networkSettings.relay_addresses).Count -ne 0 -or
+                @($networkSettings.storage_addresses).Count -ne 0 -or
+                @($networkSettings.bootstrap_multiaddrs).Count -ne 0 -or
+                $networkSettings.network_seed_public_key -cne $seedPublicKey.ToLowerInvariant() -or
+                $networkSettings.network_seed_network_id -cne $seedEnvelope.payload.network_id -or
+                $networkSettings.loopback_groups -ne $true) {
+                throw 'The packaged network settings do not match the signed seed identity.'
+            }
+        }
+        if ($includeIdentity) {
+            try {
+                $networkIdentityBytes = Read-PortableArchiveEntryBytes `
+                    -Entry $entries['assets/network-identity-v1.json'] `
+                    -MaximumBytes 64KB
+                $onboardingBytes = Read-PortableArchiveEntryBytes `
+                    -Entry $entries['assets/identity-onboarding-v1.json'] `
+                    -MaximumBytes 64KB
+                $networkIdentity = [Text.UTF8Encoding]::new($false, $true).GetString($networkIdentityBytes) |
+                    ConvertFrom-Json -AsHashtable
+                $onboarding = [Text.UTF8Encoding]::new($false, $true).GetString($onboardingBytes) |
+                    ConvertFrom-Json -AsHashtable
+            }
+            catch {
+                throw 'The packaged chain identity assets are malformed.'
+            }
+            if ($networkIdentity.version -ne 1 -or
+                $networkIdentity.resolver.deployment.version -ne 1 -or
+                $networkIdentity.resolver.consensus.chain_id -ne $networkIdentity.resolver.deployment.chain_id -or
+                $networkIdentity.http.version -ne 1 -or
+                $onboarding.version -ne 1 -or
+                $onboarding.submission.mode -cnotin @('sponsor', 'self_pay', 'fallback')) {
+                throw 'The packaged chain identity/onboarding settings are inconsistent.'
+            }
+        }
+
         $layoutBytes = Read-PortableArchiveEntryBytes `
             -Entry $entries['package-layout.txt'] `
             -MaximumBytes 128
@@ -241,7 +330,8 @@ function Assert-PortablePackageArchive {
         }
         return [PSCustomObject]@{
             Members = $files
-            HasNetworkSeeds = ($presentSeedMembers.Count -eq $seedMembers.Count)
+            HasNetworkSeeds = $includeSeeds
+            HasIdentityConfigs = $includeIdentity
         }
     }
     finally {
@@ -507,25 +597,33 @@ namespace AslFirewall {
 function Set-AslFirewallRule {
     [CmdletBinding()]
     param(
-        [Parameter(Mandatory)][ValidateSet('Status', 'Allow', 'Remove')][string]$Action,
+        [Parameter(Mandatory)][ValidateSet('Status', 'Allow', 'AllowLan', 'Remove')][string]$Action,
         [Parameter(Mandatory)][ValidatePattern('^asl\.net\.[0-9a-f]{32}$')][string]$ProfileName,
         [Parameter(Mandatory)][string]$NetProgram,
         [ValidateSet('Domain', 'Private', 'Public')]
-        [string[]]$NetworkProfiles = @('Domain', 'Private')
+        [string[]]$NetworkProfiles = @('Domain', 'Private'),
+        [ValidateRange(1, 65535)][int]$TcpPort = 4001,
+        [ValidateRange(1, 65535)][int]$QuicPort = 4002
     )
 
-    $tcpPort = 4001
-    $quicPort = 4002
+    $mdnsPort = 5353
     $prefix = "ASL-$ProfileName-"
     $tcpName = "$prefix-TCP"
     $udpName = "$prefix-UDP"
+    $lanTcpName = "$prefix-LAN-TCP"
+    $lanQuicName = "$prefix-LAN-QUIC"
+    $lanMdnsName = "$prefix-LAN-MDNS"
     $program = (Resolve-Path -LiteralPath $NetProgram -ErrorAction Stop).Path
     if ([IO.Path]::GetFileName($program) -ne 'asl-net.exe') {
         throw 'Firewall program must be asl-net.exe.'
     }
 
     $existing = @(Get-NetFirewallRule -PolicyStore PersistentStore -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -eq $tcpName -or $_.Name -eq $udpName })
+        Where-Object {
+            $_.Name -eq $tcpName -or $_.Name -eq $udpName -or
+            $_.Name -eq $lanTcpName -or $_.Name -eq $lanQuicName -or
+            $_.Name -eq $lanMdnsName
+        })
     if ($Action -eq 'Status') {
         $rules = foreach ($rule in $existing) {
             $ports = $rule | Get-NetFirewallPortFilter
@@ -544,7 +642,7 @@ function Set-AslFirewallRule {
         }
         [ordered]@{
             profile_name = $ProfileName
-            expected_ports = @($tcpPort, $quicPort)
+            expected_ports = @($TcpPort, $QuicPort, $mdnsPort)
             rules = @($rules)
         } | ConvertTo-Json -Depth 8 -Compress
         return
@@ -561,6 +659,56 @@ function Set-AslFirewallRule {
 
     Initialize-AslFirewallNative
     $packageSid = [AslFirewall.Profile]::Ensure($ProfileName)
+    if ($Action -eq 'AllowLan') {
+        $common = @{
+            PolicyStore = 'PersistentStore'
+            Direction = 'Inbound'
+            Action = 'Allow'
+            Program = $program
+            Package = $packageSid
+            Profile = 'Any'
+            EdgeTraversalPolicy = 'Block'
+            LocalAddress = 'Any'
+            RemoteAddress = @(
+                'LocalSubnet',
+                '10.0.0.0/8',
+                '172.16.0.0/12',
+                '192.168.0.0/16',
+                '169.254.0.0/16',
+                'fc00::/7'
+            )
+        }
+        $created = @()
+        try {
+            $tcp = New-NetFirewallRule @common -Protocol TCP -LocalPort $tcpPort `
+                -Name $lanTcpName -DisplayName $lanTcpName -ErrorAction Stop
+            $created += $tcp
+            $quic = New-NetFirewallRule @common -Protocol UDP -LocalPort $quicPort `
+                -Name $lanQuicName -DisplayName $lanQuicName -ErrorAction Stop
+            $created += $quic
+            $mdns = New-NetFirewallRule @common -Protocol UDP -LocalPort $mdnsPort `
+                -Name $lanMdnsName -DisplayName $lanMdnsName -ErrorAction Stop
+            $created += $mdns
+        }
+        catch {
+            foreach ($rule in $created) {
+                $rule | Remove-NetFirewallRule -ErrorAction SilentlyContinue
+            }
+            throw
+        }
+        [ordered]@{
+            profile_name = $ProfileName
+            package = $packageSid
+            profiles = @('Any')
+            remote_addresses = $common.RemoteAddress
+            tcp_port = $tcpPort
+            quic_port = $quicPort
+            mdns_port = $mdnsPort
+            rules = @($tcp.Name, $quic.Name, $mdns.Name)
+        } | ConvertTo-Json -Depth 8 -Compress
+        return
+    }
+
     $common = @{
         PolicyStore = 'PersistentStore'
         Direction = 'Inbound'
@@ -578,12 +726,27 @@ function Set-AslFirewallRule {
     $common.Protocol = 'UDP'
     $common.LocalPort = $quicPort
     $udp = New-NetFirewallRule @common -Name $udpName -DisplayName $udpName -ErrorAction Stop
+    $mdnsCommon = $common.Clone()
+    $mdnsCommon.Protocol = 'UDP'
+    $mdnsCommon.LocalPort = $mdnsPort
+    $mdnsCommon.RemoteAddress = @(
+        'LocalSubnet',
+        '10.0.0.0/8',
+        '172.16.0.0/12',
+        '192.168.0.0/16',
+        '169.254.0.0/16',
+        'fc00::/7'
+    )
+    $mdns = New-NetFirewallRule @mdnsCommon `
+        -Name $lanMdnsName -DisplayName $lanMdnsName -ErrorAction Stop
     [ordered]@{
         profile_name = $ProfileName
         package = $packageSid
         profiles = $NetworkProfiles
         tcp_port = $tcpPort
         quic_port = $quicPort
-        rules = @($tcp.Name, $udp.Name)
+        mdns_port = $mdnsPort
+        mdns_remote_addresses = $mdnsCommon.RemoteAddress
+        rules = @($tcp.Name, $udp.Name, $mdns.Name)
     } | ConvertTo-Json -Depth 8 -Compress
 }

@@ -1868,6 +1868,12 @@ pub(crate) mod tests {
             let root = std::env::temp_dir()
                 .join(format!("asl-transfer-send-{:032x}", rand::random::<u128>()));
             fs::create_dir(&root).unwrap();
+            let root = root.canonicalize().unwrap();
+            let root_text = root.to_string_lossy();
+            let root = root_text
+                .strip_prefix(r"\\?\")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(root_text.as_ref()));
             Self(root)
         }
 

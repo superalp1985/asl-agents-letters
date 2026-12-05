@@ -54,7 +54,7 @@ impl CoreAdmission {
             &packet,
             candidate.version,
             &candidate.roster.members,
-            self.resolver.deployment().chain_id,
+            self.resolver.chain_id(),
             now_ms,
         )
     }
@@ -81,7 +81,7 @@ impl CoreAdmission {
             signature_key: package.leaf_node().signature_key().clone(),
         };
         self.verify_admitted_group_leaf(connection_id, wire_id, &leaf, now_ms)?;
-        let chain_id = self.resolver.deployment().chain_id;
+        let chain_id = self.resolver.chain_id();
         let lookup = MlsWelcomeRequest {
             local_creator: &candidate.roster.creator,
             recipient: target.certificate.agent_id,

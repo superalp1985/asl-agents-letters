@@ -6,8 +6,9 @@ Windows 发布有两条独立信任链，不能互相替代：
 2. **ASL Ed25519 update manifest** 证明 ZIP、版本、长度和 SHA-256，并由已安装的 ASL 更新器独立验证。产品更新不依赖购买 Authenticode 证书。
 
 发布私钥必须位于仓库外。仓库和构建产物只能包含公钥。
-当前便携包布局为 `asl-windows-layout-v4`；Ed25519 更新清单格式仍为 v1。
+当前便携包布局为 `asl-windows-layout-v5`；Ed25519 更新清单格式仍为 v1。v4 RC 安装的更新器不认识新增链配置成员，首次切换到 v5 必须重新安装新版；profile 数据目录和 Agent 身份格式不变，重装时继续选择原 profile。v5 后的更新仍由便携更新器原子切换。
 包内同时携带 Microsoft 签名的 `vcruntime140.dll`，用户不需要另装 VC++ 运行库。
+首次启动摘要可一次授权 ASL 自动发现与连接。默认 Hybrid 监听只绑定私网/链路本地接口；防火墙规则限制为 `asl-net.exe`、稳定 AppContainer SID、私网来源和 TCP 4001/UDP 4002/mDNS UDP 5353，不要求公网入站或云安全组端口转发。该网络授权不授予好友、群或文件权限。
 
 ## 构建和 Authenticode
 
@@ -86,7 +87,7 @@ $releaseRoot = Join-Path $env:ASL_HOME 'release'
 
 验证调用上一版 Core 的 `--verify-update`，不构建、不联网、不修改安装资料。已有受信任安装时，也可只传 `-TrustedInstallRoot '<protected root>'`，由 verifier 使用该根目录的固定公钥和旧版 Core；布局验证器优先来自当前受信任源码树，单文件分发时才回退到该安装根。它同时严格校验 ZIP 相对路径、固定成员集合、清单顺序、SBOM 合约和每个包内 SHA-256。`-RequireAuthenticode` 把六个 EXE 临时释放到指定本地目录并使用本机信任/吊销状态复核；生产验收仍须保存证书和时间戳服务的外部证据。
 
-## 可选签名网络入口
+## 正式发布的签名网络入口
 
 生产 seed 仅来自运营者实际运行并独立核验的入口清单。签名工具不生成密钥；专用 Ed25519 私钥须经组织批准的密钥管理流程在仓库外 provision。它验证 V1 payload、时间范围、两个以上不同 operator、PeerId 后缀绑定、角色和数量限制，然后按运行时要求对 compact JSON payload 签名：
 
@@ -112,11 +113,13 @@ python3 scripts/network-seeds.py verify \
   -NetworkSeeds '<release-staging>\network-seeds.json' `
   -NetworkSeedPublicKey '<release-staging>\network-seeds.public-key.hex' `
   -NetworkSeedNetworkId '<expected-network-id>' `
+  -NetworkIdentityConfiguration '<release-staging>\network-identity-v1.json' `
+  -IdentityOnboardingConfiguration '<release-staging>\identity-onboarding-v1.json' `
   -AuthenticodeThumbprint '<certificate thumbprint>' `
   -SignToolPath '<signtool.exe>'
 ```
 
-打包器会重新验签、检查 network ID，并将 seed envelope 和公钥纳入包内 `SHA256SUMS.txt` 及后续 Ed25519 manifest。用户的本机 `network-settings-v1.json` 仍需配置相同的 `network_seed_public_key` 和 `network_seed_network_id`。签名不是可达性证明；真实入口必须由运营者独立测试。
+签名 seed 是可选网络覆盖配置，不是 ASL 客户端入网条件。Mainline DHT 提供通用公网发现；relay 和 storage 也不是客户端必需服务。要发布可进行区块链身份验证的配置包，仍须提供来自真实部署的网络身份和 onboarding 配置。打包器使用 Rust Core 校验链配置；若提供 seed，会重新验签并把它与其它资产纳入 `SHA256SUMS.txt` 及后续 Ed25519 manifest。新 profile 的 `asl setup` 会自动安装包内配置；用户已有配置不会被覆盖。签名不是可达性证明，真实链 registry/RPC 仍须由运营者独立配置。
 
 ## 发布和更新
 

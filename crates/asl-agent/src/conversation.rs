@@ -380,6 +380,7 @@ fn frame_metadata(
         | WireFrame::PairingInvite(_)
         | WireFrame::PairingExchange(_)
         | WireFrame::GroupEnvelope(_)
+        | WireFrame::DirectMessage(_)
         | WireFrame::Expression(_)
         | WireFrame::ContextRequest(_)
         | WireFrame::ContextOffer(_)

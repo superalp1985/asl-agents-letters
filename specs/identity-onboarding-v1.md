@@ -1,13 +1,14 @@
 # ASL Identity Onboarding v1
 
-Status: the local orchestration and submission adapters are implemented in
-`crates/asl-app/src/identity_onboarding.rs`. Live contract deployment, funded
-transaction submission, and real RPC finality remain deployment verification
-work, not claims made by this repository.
+Status: local identity setup defaults to TOFU and does not require this
+onboarding flow. The optional chain-anchor orchestration and submission
+adapters are implemented in `crates/asl-app/src/identity_onboarding.rs`. Live
+contract deployment, funded transaction submission, and real RPC finality
+remain deployment verification work, not claims made by this repository.
 
 ## Inputs
 
-Onboarding reads these explicit local inputs:
+Chain-mode onboarding reads these explicit local inputs:
 
 - `state/network-identity-v1.json`: chain ID, registry deployment, runtime code
   hash, trusted checkpoint, beacon endpoints, and execution endpoints.
@@ -23,6 +24,7 @@ repository.
 ## Command
 
 ```text
+asl setup
 asl setup --network-identity-config <trusted-network.json> --identity-onboarding-config <submission.json> --onboard
 asl setup --status
 asl-core --identity-registration onboard
@@ -35,10 +37,12 @@ asl-core --identity-registration revoke-onchain <sequence> <deadline>
 transaction hash, route, and last bounded error before advancing.
 
 `asl setup` validates explicitly supplied configuration using the existing
-network and submission validators. It writes only into missing profile config
-files; it does not fetch or invent trust anchors. `--status` returns local
-onboarding and migration status. This JSON is an orchestration view, not a
-signed proof and not group membership.
+network and submission validators. A trusted release package may carry the
+operator-selected network and onboarding configuration; setup imports those
+files only when the profile does not already contain local configuration.
+Nothing fetches or invents trust anchors. `--status` returns local onboarding
+and migration status. This JSON is an orchestration view, not a signed proof
+and not group membership.
 
 ## Encrypted Migration
 

@@ -675,10 +675,13 @@ fn directory_requires_raw_peer_order_and_unique_peer_ids_and_serials() {
 }
 
 #[test]
-fn directory_requires_nonzero_registry_sequence_and_bounded_cert_and_revocation_arrays() {
-    let mut wrong = directory();
-    wrong.registry_sequence = 0;
-    reject_directory(wrong);
+fn directory_accepts_zero_registry_sequence_and_bounds_cert_and_revocation_arrays() {
+    let mut local = directory();
+    local.registry_sequence = 0;
+    assert!(
+        encode_record_payload(&RecordPayload::DeviceDirectory(local)).is_ok(),
+        "TOFU directories use registry sequence zero"
+    );
     let mut wrong = directory();
     wrong.devices = (1..=65).map(certificate).collect();
     wrong.revoked_serials.clear();

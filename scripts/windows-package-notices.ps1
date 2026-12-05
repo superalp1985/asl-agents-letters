@@ -135,7 +135,7 @@ $sbom = [ordered]@{
         }
         properties = @(
             @{ name = 'asl:git_commit'; value = $gitCommit }
-            @{ name = 'asl:package_layout'; value = 'asl-windows-layout-v4' }
+            @{ name = 'asl:package_layout'; value = 'asl-windows-layout-v5' }
         )
     }
     components = $components.ToArray()

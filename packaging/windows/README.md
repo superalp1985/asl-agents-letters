@@ -86,21 +86,17 @@ Configure the root `asl.exe` as the MCP host command with arguments
 updates within that installation; reconnect the host to use the new release.
 Packaging does not enable MCP or grant permission to query or transfer files.
 
-Windows clients do not need inbound access by default. Outbound relay and
-AutoNAT/DCUtR remain the preferred path. A local user may explicitly enable
-direct mode from the Nodes page or with:
+The first-run summary asks once whether ASL may discover and connect
+automatically. After approval, mDNS discovers peers on the same LAN and the
+client uses the general Mainline DHT for public discovery. It binds available
+LAN/public interfaces and requests router port mapping through PCP, UPnP, or
+NAT-PMP when supported. Public discovery exposes the public IP and port to DHT
+participants. No ASL-operated bootstrap, relay, or storage service is required.
 
-```powershell
-asl-core.exe --network direct on private,domain
-asl-core.exe --network direct status
-asl-core.exe --network direct off
-```
-
-Direct mode requests one UAC confirmation and creates only two inbound rules
-for the stable AppContainer identity and `asl-net.exe`: TCP 4001 and UDP 4002.
-It does not disable the firewall or open a broad ephemeral port range. A public
-cloud host may use `--network direct on public` after the provider security
-group is separately configured. See
+Windows requests one UAC approval for TCP 4001 and UDP 4002 inbound rules bound
+to the stable AppContainer identity and `asl-net.exe` across network profiles.
+The mDNS UDP 5353 rule remains limited to local network sources. These rules
+are removed when application-level network access is revoked. See
 [`docs/firewall-networking.md`](../../docs/firewall-networking.md).
 
 For offline updates, close ASL first and run the updater in PowerShell 7.

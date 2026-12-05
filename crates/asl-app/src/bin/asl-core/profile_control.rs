@@ -8,7 +8,7 @@ use asl_types::error::AslError;
 pub(super) fn run(args: &[OsString]) -> Result<(), AslError> {
     let home = PathBuf::from(env::var_os("ASL_HOME").ok_or(AslError::InvalidStorageRoot)?);
     let paths = AppPaths::open_existing(&home)?;
-    let _pin = PinnedHome::open(&home)?;
+    let _pin = PinnedHome::open(paths.dos_root())?;
     let database = paths.state().join("asl.sqlite3");
     match args {
         [action, target] if action == "lookup" => {

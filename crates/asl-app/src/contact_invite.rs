@@ -6,6 +6,7 @@ use asl_types::{
         ContactProvenance, MAX_PAKE_CODE_DIGITS, MAX_PAKE_LIFETIME_MS, MIN_PAKE_CODE_DIGITS,
         PairingInvite, validate_pairing_note,
     },
+    record::short_code as agent_short_code,
 };
 use rand::{TryRng, rngs::SysRng};
 
@@ -18,6 +19,7 @@ const TOKEN_HASH_DOMAIN: &[u8] = b"ASL-CONTACT-INVITE-TOKEN-v1\0";
 const SHORT_CODE_LIMIT: u64 = 10_000_000_000_000_000;
 const SHORT_CODE_SCHEME: &str = "ASL-CONTACT-INVITE-CODE:1:";
 const PAKE_CODE_SCHEME: &str = "ASL-PAKE-CODE:1:";
+const BINDING_CODE_SCHEME: &str = "ASL-BINDING-CODE:1:";
 
 pub fn issue(
     identity: &AgentIdentity,
@@ -26,6 +28,46 @@ pub fn issue(
     lifetime_ms: u64,
 ) -> Result<ContactInviteV1, AslError> {
     issue_with_provenance(identity, note, None, now_ms, lifetime_ms)
+}
+
+/// The short headless pairing path binds one expiring contact invitation to
+/// the local stable binding code. Whoever knows that code can find the public
+/// DHT provider and request this invitation; the inviter still records the
+/// final one-time pairing receipt.
+pub fn issue_for_binding_code(
+    identity: &AgentIdentity,
+    note: &str,
+    now_ms: u64,
+    lifetime_ms: u64,
+) -> Result<ContactInviteV1, AslError> {
+    if lifetime_ms == 0 || lifetime_ms > MAX_CONTACT_INVITE_LIFETIME_MS {
+        return Err(AslError::InvalidMessage);
+    }
+    validate_pairing_note(note)?;
+    let expires_at_ms = now_ms
+        .checked_add(lifetime_ms)
+        .filter(|expires| *expires <= i64::MAX as u64)
+        .ok_or(AslError::InvalidMessage)?;
+    let binding_code = agent_short_code(identity.agent_id());
+    let token = token_from_short_code(&format!("{binding_code:016}"))?;
+    let mut random = [0; 16];
+    SysRng
+        .try_fill_bytes(&mut random)
+        .map_err(|_| AslError::InvalidIdentity)?;
+    let mut invite = ContactInviteV1 {
+        version: asl_types::contact_invite::CONTACT_INVITE_VERSION,
+        invite_id: Id128(random),
+        token,
+        inviter: identity.agent_id(),
+        created_at_ms: now_ms,
+        expires_at_ms,
+        note: note.to_owned(),
+        provenance: None,
+        signature: Signature65([0; Signature65::LENGTH]),
+    };
+    invite.validate(now_ms)?;
+    invite.signature = identity.sign_domain_message(&invite.signing_preimage(now_ms)?)?;
+    Ok(invite)
 }
 
 pub fn issue_pake(
@@ -161,6 +203,22 @@ pub fn short_code_envelope(inviter: AgentId, device: &PeerId, invite: &ContactIn
         bs58::encode(device.as_bytes()).into_string(),
         short_code(invite)
     )
+}
+
+pub fn binding_code_envelope(code: u64) -> Result<String, AslError> {
+    if code == 0 || code >= SHORT_CODE_LIMIT {
+        return Err(AslError::InvalidMessage);
+    }
+    Ok(format!("{BINDING_CODE_SCHEME}{code:016}"))
+}
+
+pub fn parse_binding_code_envelope(value: &str) -> Result<(u64, Id128), AslError> {
+    let code = value
+        .strip_prefix(BINDING_CODE_SCHEME)
+        .ok_or(AslError::InvalidMessage)?;
+    let code_u64 = code.parse::<u64>().map_err(|_| AslError::InvalidMessage)?;
+    let token = token_from_short_code(code)?;
+    Ok((code_u64, token))
 }
 
 pub fn pake_code(invite: &ContactInviteV1) -> Option<String> {

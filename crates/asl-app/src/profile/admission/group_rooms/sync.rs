@@ -245,7 +245,7 @@ impl CoreAdmission {
         candidate.base.require_source(&requester)?;
         let head = candidate.version.mls_epoch;
         let head_binding = sync_epoch_binding(&candidate.group, candidate.provider.crypto())?;
-        let chain_id = self.resolver.deployment().chain_id;
+        let chain_id = self.resolver.chain_id();
         let owner = store
             .group_access_owner(request.group_id)?
             .ok_or(AslError::PolicyDenied)?;
@@ -366,7 +366,7 @@ impl CoreAdmission {
                     base: candidate,
                     roster,
                 };
-                let chain_id = self.resolver.deployment().chain_id;
+                let chain_id = self.resolver.chain_id();
                 let owner = store
                     .group_access_owner(wire_id)?
                     .ok_or(AslError::PolicyDenied)?;
@@ -436,7 +436,7 @@ impl CoreAdmission {
             .load_sealed_room(store, wire_id)?
             .ok_or(AslError::PolicyDenied)?;
         candidate.require_source(&source.certificate)?;
-        store.require_mls_member(&source, self.resolver.deployment().chain_id, now_ms)?;
+        store.require_mls_member(&source, self.resolver.chain_id(), now_ms)?;
         Ok((source.certificate, candidate))
     }
 
@@ -474,7 +474,7 @@ impl CoreAdmission {
             &directory,
         )?;
         let committer = super::member_evidence(author.certificate.clone(), &directory)?;
-        store.require_mls_member(&committer, self.resolver.deployment().chain_id, now_ms)?;
+        store.require_mls_member(&committer, self.resolver.chain_id(), now_ms)?;
         let owner = store
             .group_access_owner(wire_id)?
             .ok_or(AslError::PolicyDenied)?;
@@ -633,7 +633,7 @@ impl CoreAdmission {
                 ciphertext: step.ciphertext,
             }),
         };
-        let chain_id = self.resolver.deployment().chain_id;
+        let chain_id = self.resolver.chain_id();
         let current_time = || {
             let now = match step.from {
                 Some((connection, peer)) => self.sync_peer_is_live(connection, peer, clock)?,

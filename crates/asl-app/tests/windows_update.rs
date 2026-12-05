@@ -27,7 +27,7 @@ fn offline_update_switches_only_after_core_preflight() {
     fs::copy(env!("CARGO_BIN_EXE_asl-core"), dist.join("asl-core.exe")).unwrap();
     let host = dist.join("asl.exe");
     fs::copy(env!("CARGO_BIN_EXE_asl"), &host).unwrap();
-    fs::write(dist.join("package-layout.txt"), "asl-windows-layout-v4").unwrap();
+    fs::write(dist.join("package-layout.txt"), "asl-windows-layout-v5").unwrap();
     fs::write(dist.join("active-release.txt"), BASELINE).unwrap();
     for name in ["Portable-Layout.ps1", "Update-ASL.ps1"] {
         fs::copy(sources.join(name), dist.join(name)).unwrap();

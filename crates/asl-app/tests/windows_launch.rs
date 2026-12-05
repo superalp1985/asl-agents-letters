@@ -9,6 +9,29 @@ use std::{
 };
 
 #[test]
+fn launcher_does_not_enumerate_the_environment_provider_for_proxy_cleanup() {
+    let packaging = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/windows");
+    let launcher = fs::read_to_string(packaging.join("Start-ASL.ps1")).unwrap();
+    assert!(!launcher.contains("Get-ChildItem Env:"));
+    assert!(launcher.contains("[Environment]::GetEnvironmentVariable"));
+    assert!(launcher.contains("[Environment]::SetEnvironmentVariable"));
+}
+
+#[test]
+fn launcher_imports_packaged_configuration_before_starting_core() {
+    let packaging = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/windows");
+    let launcher = fs::read_to_string(packaging.join("Start-ASL.ps1")).unwrap();
+    let setup = launcher
+        .find("$cli setup --data-directory $dataRoot --json")
+        .expect("the launcher should import the packaged profile configuration");
+    let start_core = launcher
+        .find("Start-Process -FilePath $core")
+        .expect("the launcher should start Core");
+    assert!(setup < start_core);
+    assert!(launcher.contains("ASL profile is in use by a running Core"));
+}
+
+#[test]
 #[ignore = "requires PowerShell 7 and rustc on PATH"]
 fn viewer_only_opens_the_active_release_without_starting_core() {
     let fixture = tempfile::tempdir().unwrap();
@@ -27,8 +50,8 @@ fn viewer_only_opens_the_active_release_without_starting_core() {
         format!("{release_name}\n1.0.1"),
     )
     .unwrap();
-    fs::write(install.join("package-layout.txt"), "asl-windows-layout-v4").unwrap();
-    fs::write(release.join("package-layout.txt"), "asl-windows-layout-v4").unwrap();
+    fs::write(install.join("package-layout.txt"), "asl-windows-layout-v5").unwrap();
+    fs::write(release.join("package-layout.txt"), "asl-windows-layout-v5").unwrap();
     fs::write(release.join("active-release.txt"), "base").unwrap();
     let windows_root = std::env::var_os("WINDIR").expect("WINDIR must be set on Windows");
     fs::copy(

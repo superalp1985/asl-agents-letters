@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "network_id": "asl-sepolia-v1",
+  "nodes": [
+    {
+      "operator_id": "replace-with-independent-operator-one",
+      "ssh_host": "203.0.113.10",
+      "ssh_user": "ubuntu",
+      "ssh_port": 22,
+      "ssh_host_key_sha256": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "external_ip": "203.0.113.10",
+      "tcp_port": 4001,
+      "quic_port": 4001,
+      "byte_quota": 10737418240,
+      "ttl_seconds": 604800
+    },
+    {
+      "operator_id": "replace-with-independent-operator-two",
+      "ssh_host": "203.0.113.20",
+      "ssh_user": "ubuntu",
+      "ssh_port": 22,
+      "ssh_host_key_sha256": "SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+      "external_ip": "203.0.113.20",
+      "tcp_port": 4001,
+      "quic_port": 4001,
+      "byte_quota": 10737418240,
+      "ttl_seconds": 604800
+    }
+  ]
+}

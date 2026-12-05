@@ -1,6 +1,6 @@
 use std::{
     fs::{self, File},
-    io::Read,
+    io::{Read, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::Path,
 };
@@ -16,6 +16,7 @@ const MAX_NETWORK_SETTINGS_BYTES: u64 = 16_384;
 const MAX_BOOTSTRAP_ADDRESSES: usize = 32;
 const MAX_BOOTSTRAP_NODES: usize = 32;
 const MAX_BOOTSTRAP_ADDRESSES_PER_NODE: usize = 8;
+const MAX_DISCONNECTED_PEERS: usize = 128;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub(crate) struct SignedNetworkSeedsStatusV1 {
@@ -30,6 +31,8 @@ pub(crate) struct SignedNetworkSeedsStatusV1 {
 struct VerifiedNetworkSeedsV1 {
     status: SignedNetworkSeedsStatusV1,
     addresses: Vec<String>,
+    relay_addresses: Vec<String>,
+    storage_addresses: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -133,7 +136,13 @@ pub struct NetworkSettingsV1 {
     pub tcp_port: u16,
     pub quic_port: u16,
     #[serde(default)]
+    pub auto_connect_authorized: bool,
+    #[serde(default)]
+    pub disconnected_peers: Vec<String>,
+    #[serde(default)]
     pub relay_addresses: Vec<String>,
+    #[serde(default)]
+    pub storage_addresses: Vec<String>,
     #[serde(default)]
     pub bootstrap_multiaddrs: Vec<String>,
     #[serde(default)]
@@ -152,21 +161,40 @@ impl Default for NetworkSettingsV1 {
     fn default() -> Self {
         Self {
             version: 1,
-            address_scope: NetworkAddressScopeV1::LoopbackOnly,
-            listen_on_interfaces: false,
-            tcp_port: 0,
-            quic_port: 0,
+            address_scope: NetworkAddressScopeV1::Hybrid,
+            listen_on_interfaces: true,
+            tcp_port: crate::sandbox_profile::DIRECT_TCP_PORT,
+            quic_port: crate::sandbox_profile::DIRECT_QUIC_PORT,
+            auto_connect_authorized: false,
+            disconnected_peers: Vec::new(),
             relay_addresses: Vec::new(),
+            storage_addresses: Vec::new(),
             bootstrap_multiaddrs: Vec::new(),
             traversal: NetworkTraversalSettingsV1::default(),
             network_seed_public_key: None,
             network_seed_network_id: None,
-            loopback_groups: false,
+            loopback_groups: true,
         }
     }
 }
 
 impl NetworkSettingsV1 {
+    pub fn validate_release_seed_set(
+        bytes: &[u8],
+        public_key: &str,
+        network_id: &str,
+        now_ms: u64,
+    ) -> Result<(), AslError> {
+        let mut settings = Self {
+            address_scope: NetworkAddressScopeV1::InternetOnly,
+            network_seed_public_key: Some(public_key.to_owned()),
+            network_seed_network_id: Some(network_id.to_owned()),
+            ..Self::default()
+        };
+        settings.apply_signed_seeds(bytes, now_ms)?;
+        Ok(())
+    }
+
     pub fn load(path: &Path) -> Result<Self, AslError> {
         let Some(bytes) = read_optional_file(path)? else {
             return Ok(Self::default());
@@ -177,6 +205,39 @@ impl NetworkSettingsV1 {
             return Err(AslError::InvalidIdentity);
         }
         settings.validate()?;
+        Ok(settings)
+    }
+
+    pub(crate) fn load_with_packaged_seed_trust(
+        profile_path: &Path,
+        packaged_path: &Path,
+    ) -> Result<Self, AslError> {
+        let mut settings = Self::load(profile_path)?;
+        if !settings.import_packaged_seed_trust_if_missing(packaged_path)? {
+            return Ok(settings);
+        }
+
+        let bytes = serde_json::to_vec(&settings).map_err(|_| AslError::InvalidIdentity)?;
+        crate::paths::validate_existing_components(profile_path)?;
+        let staging = profile_path.with_extension(format!("{:032x}.tmp", rand::random::<u128>()));
+        {
+            let mut output = fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&staging)?;
+            if let Err(error) = output.write_all(&bytes).and_then(|()| output.sync_all()) {
+                drop(output);
+                let _ = fs::remove_file(&staging);
+                return Err(error.into());
+            }
+        }
+        if profile_path.try_exists()? {
+            fs::remove_file(profile_path)?;
+        }
+        if let Err(error) = fs::rename(&staging, profile_path) {
+            let _ = fs::remove_file(&staging);
+            return Err(error.into());
+        }
         Ok(settings)
     }
 
@@ -194,6 +255,28 @@ impl NetworkSettingsV1 {
         Ok(self)
     }
 
+    pub fn set_peer_disconnected(
+        &mut self,
+        peer_id: &str,
+        disconnected: bool,
+    ) -> Result<(), AslError> {
+        if !is_canonical_peer_id(peer_id) {
+            return Err(AslError::InvalidIdentity);
+        }
+        if disconnected {
+            if !self.disconnected_peers.iter().any(|peer| peer == peer_id) {
+                if self.disconnected_peers.len() >= MAX_DISCONNECTED_PEERS {
+                    return Err(AslError::InvalidPolicyState);
+                }
+                self.disconnected_peers.push(peer_id.to_owned());
+                self.disconnected_peers.sort();
+            }
+        } else {
+            self.disconnected_peers.retain(|peer| peer != peer_id);
+        }
+        self.validate()
+    }
+
     pub fn listener_address(&self, port: u16) -> SocketAddr {
         let ip = match self.address_scope {
             NetworkAddressScopeV1::LoopbackOnly => Ipv4Addr::LOCALHOST,
@@ -208,20 +291,43 @@ impl NetworkSettingsV1 {
     pub fn validate(&self) -> Result<(), AslError> {
         let traversal = self.traversal.transport_config()?;
         if self.relay_addresses.len() > usize::from(traversal.max_relay_endpoints)
+            || self.storage_addresses.len() > 8
             || self.bootstrap_multiaddrs.len() > MAX_BOOTSTRAP_ADDRESSES
+            || self.disconnected_peers.len() > MAX_DISCONNECTED_PEERS
             || self
                 .relay_addresses
                 .iter()
                 .any(|address| address.len() > MAX_RELAY_ENDPOINT_BYTES)
+            || self
+                .storage_addresses
+                .iter()
+                .any(|address| address.len() > MAX_RELAY_ENDPOINT_BYTES)
+            || self
+                .disconnected_peers
+                .iter()
+                .any(|peer| !is_canonical_peer_id(peer))
+            || self
+                .disconnected_peers
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                != self.disconnected_peers.len()
             || (self.address_scope == NetworkAddressScopeV1::RelayOnly
                 && (self.listen_on_interfaces || self.relay_addresses.is_empty()))
         {
             return Err(AslError::InvalidIdentity);
         }
-        let mut unique = std::collections::HashSet::new();
+        let mut unique_relays = std::collections::HashSet::new();
         for address in &self.relay_addresses {
             let parsed = relay_endpoint_config(address).map_err(|_| AslError::InvalidIdentity)?;
-            if !unique.insert(parsed) {
+            if !unique_relays.insert(parsed) {
+                return Err(AslError::InvalidIdentity);
+            }
+        }
+        let mut unique_storage = std::collections::HashSet::new();
+        for address in &self.storage_addresses {
+            let parsed = relay_endpoint_config(address).map_err(|_| AslError::InvalidIdentity)?;
+            if !unique_storage.insert(parsed) {
                 return Err(AslError::InvalidIdentity);
             }
         }
@@ -263,6 +369,57 @@ impl NetworkSettingsV1 {
         self.apply_signed_seeds(&bytes, now_ms)
     }
 
+    pub(crate) fn install_packaged_settings_if_missing(
+        profile_path: &Path,
+        packaged_path: &Path,
+    ) -> Result<bool, AslError> {
+        if read_optional_file(profile_path)?.is_some() {
+            return Ok(false);
+        }
+        let Some(bytes) = read_optional_file(packaged_path)? else {
+            return Ok(false);
+        };
+        let settings: Self =
+            serde_json::from_slice(&bytes).map_err(|_| AslError::InvalidIdentity)?;
+        validate_packaged_seed_settings(&settings)?;
+
+        let mut output = match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(profile_path)
+        {
+            Ok(output) => output,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        if let Err(error) = output.write_all(&bytes).and_then(|()| output.sync_all()) {
+            drop(output);
+            let _ = fs::remove_file(profile_path);
+            return Err(error.into());
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn import_packaged_seed_trust_if_missing(
+        &mut self,
+        packaged_path: &Path,
+    ) -> Result<bool, AslError> {
+        if self.network_seed_public_key.is_some() || self.network_seed_network_id.is_some() {
+            return Ok(false);
+        }
+        let Some(bytes) = read_optional_file(packaged_path)? else {
+            return Ok(false);
+        };
+        let packaged: Self =
+            serde_json::from_slice(&bytes).map_err(|_| AslError::InvalidIdentity)?;
+        validate_packaged_seed_settings(&packaged)?;
+
+        self.network_seed_public_key = packaged.network_seed_public_key;
+        self.network_seed_network_id = packaged.network_seed_network_id;
+        self.validate()?;
+        Ok(true)
+    }
+
     pub(crate) fn signed_seed_file_status(
         &self,
         path: &Path,
@@ -288,6 +445,24 @@ impl NetworkSettingsV1 {
     pub(crate) fn apply_signed_seeds(&mut self, bytes: &[u8], now_ms: u64) -> Result<(), AslError> {
         let verified = self.verify_signed_seeds(bytes, now_ms)?;
         self.bootstrap_multiaddrs.extend(verified.addresses);
+        for address in verified.relay_addresses {
+            let endpoint =
+                relay_endpoint_config(&address).map_err(|_| AslError::InvalidIdentity)?;
+            if !self.relay_addresses.iter().any(|current| {
+                relay_endpoint_config(current).is_ok_and(|existing| existing == endpoint)
+            }) {
+                self.relay_addresses.push(address);
+            }
+        }
+        for address in verified.storage_addresses {
+            let endpoint =
+                relay_endpoint_config(&address).map_err(|_| AslError::InvalidIdentity)?;
+            if !self.storage_addresses.iter().any(|current| {
+                relay_endpoint_config(current).is_ok_and(|existing| existing == endpoint)
+            }) {
+                self.storage_addresses.push(address);
+            }
+        }
         self.validate()
     }
 
@@ -324,6 +499,8 @@ impl NetworkSettingsV1 {
             accepted_address_count: 0,
         };
         let mut addresses = Vec::new();
+        let mut relay_addresses = Vec::new();
+        let mut storage_addresses = Vec::new();
         for node in seeds.payload.nodes {
             let expected_peer = asl_types::ids::PeerId::from_bytes(
                 bs58::decode(&node.peer_id)
@@ -341,16 +518,61 @@ impl NetworkSettingsV1 {
                 if peer != expected_peer {
                     return Err(AslError::InvalidIdentity);
                 }
+                if node.roles.iter().any(|role| role == "relay") {
+                    relay_endpoint_config(&address).map_err(|_| AslError::InvalidIdentity)?;
+                    relay_addresses.push(address.clone());
+                }
+                if node.roles.iter().any(|role| role == "storage") {
+                    relay_endpoint_config(&address).map_err(|_| AslError::InvalidIdentity)?;
+                    storage_addresses.push(address.clone());
+                }
                 addresses.push(address);
             }
         }
-        if addresses.is_empty() || addresses.len() > MAX_BOOTSTRAP_ADDRESSES {
+        if addresses.is_empty()
+            || addresses.len() > MAX_BOOTSTRAP_ADDRESSES
+            || relay_addresses.len() > usize::from(self.traversal.max_relay_endpoints)
+            || storage_addresses.len() > 8
+        {
             return Err(AslError::InvalidIdentity);
         }
         let mut status = status;
         status.accepted_address_count = addresses.len();
-        Ok(VerifiedNetworkSeedsV1 { status, addresses })
+        Ok(VerifiedNetworkSeedsV1 {
+            status,
+            addresses,
+            relay_addresses,
+            storage_addresses,
+        })
     }
+}
+
+fn validate_packaged_seed_settings(settings: &NetworkSettingsV1) -> Result<(), AslError> {
+    settings.validate()?;
+    if settings.network_seed_public_key.is_none()
+        || settings.network_seed_network_id.is_none()
+        || settings.address_scope != NetworkAddressScopeV1::Hybrid
+        || !settings.listen_on_interfaces
+        || settings.tcp_port != crate::sandbox_profile::DIRECT_TCP_PORT
+        || settings.quic_port != crate::sandbox_profile::DIRECT_QUIC_PORT
+        || settings.auto_connect_authorized
+        || !settings.disconnected_peers.is_empty()
+        || !settings.relay_addresses.is_empty()
+        || !settings.storage_addresses.is_empty()
+        || !settings.bootstrap_multiaddrs.is_empty()
+        || !settings.loopback_groups
+    {
+        return Err(AslError::InvalidIdentity);
+    }
+    Ok(())
+}
+
+fn is_canonical_peer_id(value: &str) -> bool {
+    let Ok(bytes) = bs58::decode(value).into_vec() else {
+        return false;
+    };
+    asl_types::ids::PeerId::from_bytes(bytes)
+        .is_ok_and(|peer| bs58::encode(peer.as_bytes()).into_string() == value)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -391,12 +613,25 @@ impl NetworkSeedsPayloadV1 {
         {
             return Err(AslError::InvalidIdentity);
         }
+        let mut peers = std::collections::HashSet::new();
         for node in &self.nodes {
             if node.operator_id.is_empty()
                 || node.operator_id.len() > 128
+                || node.peer_id.is_empty()
+                || node.peer_id.len() > 128
+                || !peers.insert(node.peer_id.as_str())
                 || node.multiaddrs.is_empty()
                 || node.multiaddrs.len() > MAX_BOOTSTRAP_ADDRESSES_PER_NODE
-                || !node.roles.iter().any(|role| role == "bootstrap")
+                || node.roles.is_empty()
+                || node
+                    .roles
+                    .iter()
+                    .collect::<std::collections::HashSet<_>>()
+                    .len()
+                    != node.roles.len()
+                || node.roles.iter().any(|role| {
+                    !matches!(role.as_str(), "bootstrap" | "relay" | "autonat" | "storage")
+                })
             {
                 return Err(AslError::InvalidIdentity);
             }
@@ -452,6 +687,7 @@ mod tests {
         fs,
         path::PathBuf,
         sync::atomic::{AtomicU64, Ordering},
+        time::{SystemTime, UNIX_EPOCH},
     };
 
     use super::*;
@@ -497,12 +733,299 @@ mod tests {
     }
 
     #[test]
-    fn missing_settings_keep_loopback_and_listening_disabled() {
+    fn missing_settings_default_to_hybrid_autoconnect_endpoints() {
         let directory = TestDirectory::new();
         let settings = NetworkSettingsV1::load(&directory.0.join("settings.json")).unwrap();
         assert_eq!(settings, NetworkSettingsV1::default());
-        assert_eq!(settings.address_policy(), AddressPolicy::LoopbackOnly);
-        assert!(!settings.loopback_groups);
+        assert_eq!(settings.address_policy(), AddressPolicy::Hybrid);
+        assert!(settings.listen_on_interfaces);
+        assert_eq!(settings.tcp_port, crate::sandbox_profile::DIRECT_TCP_PORT);
+        assert_eq!(settings.quic_port, crate::sandbox_profile::DIRECT_QUIC_PORT);
+        assert!(!settings.auto_connect_authorized);
+        assert!(settings.disconnected_peers.is_empty());
+        assert!(settings.loopback_groups);
+    }
+
+    #[test]
+    fn signed_package_settings_install_for_a_new_profile_without_overwriting_user_settings() {
+        let directory = TestDirectory::new();
+        let profile = directory.0.join("profile/network-settings-v1.json");
+        let packaged = directory.0.join("install/assets/network-settings-v1.json");
+        fs::create_dir_all(profile.parent().unwrap()).unwrap();
+        fs::create_dir_all(packaged.parent().unwrap()).unwrap();
+        let packaged_settings = NetworkSettingsV1 {
+            network_seed_public_key: Some("11".repeat(32)),
+            network_seed_network_id: Some("asl-test-network".into()),
+            ..NetworkSettingsV1::default()
+        };
+        fs::write(&packaged, serde_json::to_vec(&packaged_settings).unwrap()).unwrap();
+
+        assert!(
+            NetworkSettingsV1::install_packaged_settings_if_missing(&profile, &packaged).unwrap()
+        );
+        assert_eq!(
+            NetworkSettingsV1::load(&profile).unwrap(),
+            packaged_settings
+        );
+
+        let mut user_settings = packaged_settings.clone();
+        user_settings.address_scope = NetworkAddressScopeV1::LanOnly;
+        fs::write(&profile, serde_json::to_vec(&user_settings).unwrap()).unwrap();
+        assert!(
+            !NetworkSettingsV1::install_packaged_settings_if_missing(&profile, &packaged).unwrap()
+        );
+        assert_eq!(NetworkSettingsV1::load(&profile).unwrap(), user_settings);
+    }
+
+    #[test]
+    fn packaged_seed_trust_fills_missing_pin_without_overwriting_existing_network_preferences() {
+        let directory = TestDirectory::new();
+        let profile = directory.0.join("profile/network-settings-v1.json");
+        let packaged = directory.0.join("install/assets/network-settings-v1.json");
+        fs::create_dir_all(profile.parent().unwrap()).unwrap();
+        fs::create_dir_all(packaged.parent().unwrap()).unwrap();
+        let packaged_settings = NetworkSettingsV1 {
+            network_seed_public_key: Some("11".repeat(32)),
+            network_seed_network_id: Some("asl-release-network".into()),
+            ..NetworkSettingsV1::default()
+        };
+        fs::write(&packaged, serde_json::to_vec(&packaged_settings).unwrap()).unwrap();
+
+        let existing = NetworkSettingsV1 {
+            address_scope: NetworkAddressScopeV1::LanOnly,
+            listen_on_interfaces: false,
+            tcp_port: 0,
+            quic_port: 0,
+            loopback_groups: false,
+            ..NetworkSettingsV1::default()
+        };
+        fs::write(&profile, serde_json::to_vec(&existing).unwrap()).unwrap();
+        let existing =
+            NetworkSettingsV1::load_with_packaged_seed_trust(&profile, &packaged).unwrap();
+
+        assert_eq!(NetworkSettingsV1::load(&profile).unwrap(), existing);
+        assert_eq!(existing.address_scope, NetworkAddressScopeV1::LanOnly);
+        assert!(!existing.listen_on_interfaces);
+        assert_eq!(existing.tcp_port, 0);
+        assert_eq!(existing.quic_port, 0);
+        assert!(!existing.loopback_groups);
+        assert_eq!(
+            existing.network_seed_public_key.as_deref(),
+            Some("11".repeat(32).as_str())
+        );
+        assert_eq!(
+            existing.network_seed_network_id.as_deref(),
+            Some("asl-release-network")
+        );
+
+        let mut custom = existing.clone();
+        custom.network_seed_public_key = Some("22".repeat(32));
+        custom.network_seed_network_id = Some("user-network".into());
+        assert!(
+            !custom
+                .import_packaged_seed_trust_if_missing(&packaged)
+                .unwrap()
+        );
+        fs::write(&profile, serde_json::to_vec(&custom).unwrap()).unwrap();
+        let custom = NetworkSettingsV1::load_with_packaged_seed_trust(&profile, &packaged).unwrap();
+        assert_eq!(NetworkSettingsV1::load(&profile).unwrap(), custom);
+        assert_eq!(
+            custom.network_seed_public_key.as_deref(),
+            Some("22".repeat(32).as_str())
+        );
+        assert_eq!(
+            custom.network_seed_network_id.as_deref(),
+            Some("user-network")
+        );
+    }
+
+    #[test]
+    fn package_settings_without_a_trusted_seed_pin_are_rejected() {
+        let directory = TestDirectory::new();
+        let profile = directory.0.join("profile/network-settings-v1.json");
+        let packaged = directory.0.join("install/assets/network-settings-v1.json");
+        fs::create_dir_all(profile.parent().unwrap()).unwrap();
+        fs::create_dir_all(packaged.parent().unwrap()).unwrap();
+        fs::write(
+            &packaged,
+            serde_json::to_vec(&NetworkSettingsV1 {
+                address_scope: NetworkAddressScopeV1::InternetOnly,
+                loopback_groups: true,
+                ..NetworkSettingsV1::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        assert!(
+            NetworkSettingsV1::install_packaged_settings_if_missing(&profile, &packaged).is_err()
+        );
+        assert!(!profile.exists());
+    }
+
+    #[test]
+    fn signed_seed_relay_roles_become_automatic_reservation_targets() {
+        use ed25519_dalek::Signer;
+
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let signer = ed25519_dalek::SigningKey::from_bytes(&[0x37; 32]);
+        let peers = [
+            libp2p_identity::Keypair::generate_ed25519()
+                .public()
+                .to_peer_id(),
+            libp2p_identity::Keypair::generate_ed25519()
+                .public()
+                .to_peer_id(),
+        ];
+        let nodes = peers
+            .iter()
+            .enumerate()
+            .map(|(index, peer)| NetworkSeedNodeV1 {
+                operator_id: format!("operator-{index}"),
+                peer_id: peer.to_string(),
+                multiaddrs: vec![format!(
+                    "/ip4/{}/tcp/{}/p2p/{peer}",
+                    if index == 0 { "8.8.8.8" } else { "1.1.1.1" },
+                    40_000 + index
+                )],
+                roles: vec!["bootstrap".into(), "relay".into(), "storage".into()],
+            })
+            .collect();
+        let payload = NetworkSeedsPayloadV1 {
+            version: 1,
+            network_id: "asl-test".into(),
+            generated_at_ms: now_ms.saturating_sub(1_000),
+            expires_at_ms: now_ms + 60_000,
+            nodes,
+        };
+        let signature = signer.sign(&serde_json::to_vec(&payload).unwrap());
+        let envelope = NetworkSeedsV1 {
+            payload,
+            signature: alloy_primitives::hex::encode(signature.to_bytes()),
+        };
+        let bytes = serde_json::to_vec(&envelope).unwrap();
+        NetworkSettingsV1::validate_release_seed_set(
+            &bytes,
+            &alloy_primitives::hex::encode(signer.verifying_key().to_bytes()),
+            "asl-test",
+            now_ms,
+        )
+        .unwrap();
+        let mut settings = NetworkSettingsV1 {
+            address_scope: NetworkAddressScopeV1::InternetOnly,
+            network_seed_public_key: Some(alloy_primitives::hex::encode(
+                signer.verifying_key().to_bytes(),
+            )),
+            network_seed_network_id: Some("asl-test".into()),
+            loopback_groups: true,
+            ..NetworkSettingsV1::default()
+        };
+
+        settings.apply_signed_seeds(&bytes, now_ms).unwrap();
+
+        assert_eq!(settings.bootstrap_multiaddrs.len(), 2);
+        assert_eq!(settings.relay_addresses.len(), 2);
+        assert_eq!(settings.storage_addresses.len(), 2);
+        assert!(
+            settings
+                .relay_addresses
+                .iter()
+                .any(|address| address.ends_with(&peers[1].to_string()))
+        );
+    }
+
+    #[test]
+    fn release_seed_validation_rejects_addresses_the_runtime_cannot_dial() {
+        use ed25519_dalek::Signer;
+
+        let signer = ed25519_dalek::SigningKey::from_bytes(&[0x41; 32]);
+        let peers = [
+            libp2p_identity::Keypair::generate_ed25519()
+                .public()
+                .to_peer_id(),
+            libp2p_identity::Keypair::generate_ed25519()
+                .public()
+                .to_peer_id(),
+        ];
+        let payload = NetworkSeedsPayloadV1 {
+            version: 1,
+            network_id: "asl-test".into(),
+            generated_at_ms: 1_000,
+            expires_at_ms: 10_000,
+            nodes: peers
+                .iter()
+                .enumerate()
+                .map(|(index, peer)| NetworkSeedNodeV1 {
+                    operator_id: format!("operator-{index}"),
+                    peer_id: peer.to_string(),
+                    multiaddrs: vec![format!(
+                        "/dns4/bootstrap-{index}.example.org/tcp/4001/p2p/{peer}"
+                    )],
+                    roles: vec!["bootstrap".into(), "relay".into(), "storage".into()],
+                })
+                .collect(),
+        };
+        let signature = signer.sign(&serde_json::to_vec(&payload).unwrap());
+        let envelope = NetworkSeedsV1 {
+            payload,
+            signature: alloy_primitives::hex::encode(signature.to_bytes()),
+        };
+        let bytes = serde_json::to_vec(&envelope).unwrap();
+
+        assert!(
+            NetworkSettingsV1::validate_release_seed_set(
+                &bytes,
+                &alloy_primitives::hex::encode(signer.verifying_key().to_bytes()),
+                "asl-test",
+                2_000,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn signed_seed_payload_accepts_optional_storage_nodes() {
+        let now_ms = 2_000;
+        let payload = NetworkSeedsPayloadV1 {
+            version: 1,
+            network_id: "asl-test".into(),
+            generated_at_ms: 1_000,
+            expires_at_ms: 10_000,
+            nodes: [
+                (
+                    "operator-1",
+                    "12D3KooWFRRvKk3BbR7hAsFRPDG8wZQemwpDMxQJcxDJoHxD5wPV",
+                    "8.8.8.8",
+                ),
+                (
+                    "operator-2",
+                    "12D3KooWGWdkvk21zsEjQdCCe9FsM4Vr7EtG9U6Fuha5MkNfDa9e",
+                    "1.1.1.1",
+                ),
+                (
+                    "operator-3",
+                    "12D3KooWLeL6nd1o4zsVCmHtxR5uztjSxLoKzA2r5sPmVhKVLD8o",
+                    "9.9.9.9",
+                ),
+            ]
+            .into_iter()
+            .map(|(operator_id, peer_id, ip)| NetworkSeedNodeV1 {
+                operator_id: operator_id.into(),
+                peer_id: peer_id.into(),
+                multiaddrs: vec![format!("/ip4/{ip}/tcp/4001/p2p/{peer_id}")],
+                roles: vec!["bootstrap".into(), "relay".into()],
+            })
+            .collect(),
+        };
+
+        assert!(payload.validate(now_ms).is_ok());
+
+        let mut single_storage = payload;
+        single_storage.nodes[0].roles.push("storage".into());
+        assert!(single_storage.validate(now_ms).is_ok());
     }
 
     #[test]
@@ -516,15 +1039,58 @@ mod tests {
             tcp_port: 0,
             quic_port: 40_000,
             relay_addresses: vec![],
+            storage_addresses: vec![],
             bootstrap_multiaddrs: vec![],
             traversal: NetworkTraversalSettingsV1::default(),
             network_seed_public_key: None,
             network_seed_network_id: None,
+            auto_connect_authorized: false,
+            disconnected_peers: vec![],
             loopback_groups: false,
         };
         fs::write(&path, serde_json::to_vec(&settings).unwrap()).unwrap();
         assert_eq!(NetworkSettingsV1::load(&path).unwrap(), settings);
         assert_eq!(settings.address_policy(), AddressPolicy::LanOnly);
+    }
+
+    #[test]
+    fn disconnected_peer_setting_survives_reload_and_explicit_reconnect() {
+        let directory = TestDirectory::new();
+        let path = directory.0.join("settings.json");
+        let peer = libp2p_identity::Keypair::generate_ed25519()
+            .public()
+            .to_peer_id()
+            .to_string();
+        let mut settings = NetworkSettingsV1::default();
+
+        settings.set_peer_disconnected(&peer, true).unwrap();
+        fs::write(&path, serde_json::to_vec(&settings).unwrap()).unwrap();
+        let mut loaded = NetworkSettingsV1::load(&path).unwrap();
+        assert_eq!(
+            loaded.disconnected_peers.as_slice(),
+            std::slice::from_ref(&peer)
+        );
+
+        loaded.set_peer_disconnected(&peer, false).unwrap();
+        assert!(loaded.disconnected_peers.is_empty());
+    }
+
+    #[test]
+    fn disconnected_peer_setting_rejects_invalid_and_duplicate_peer_ids() {
+        let mut settings = NetworkSettingsV1::default();
+        assert!(
+            settings
+                .set_peer_disconnected("not-a-peer-id", true)
+                .is_err()
+        );
+
+        let peer = libp2p_identity::Keypair::generate_ed25519()
+            .public()
+            .to_peer_id()
+            .to_string();
+        settings.set_peer_disconnected(&peer, true).unwrap();
+        settings.disconnected_peers.push(peer);
+        assert!(settings.validate().is_err());
     }
 
     #[test]
@@ -582,7 +1148,7 @@ mod tests {
         let mut settings = NetworkSettingsV1::default();
         assert_eq!(
             settings.listener_address(4_001),
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4_001)
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 4_001)
         );
 
         settings.address_scope = NetworkAddressScopeV1::InternetOnly;
@@ -617,6 +1183,7 @@ mod tests {
             .to_peer_id();
         let mut settings = NetworkSettingsV1 {
             address_scope: NetworkAddressScopeV1::RelayOnly,
+            listen_on_interfaces: false,
             relay_addresses: vec![format!("/ip4/127.0.0.1/tcp/4001/p2p/{relay_peer_id}")],
             ..NetworkSettingsV1::default()
         };

@@ -4,6 +4,7 @@ mod history;
 mod proof_response;
 mod publisher;
 mod session;
+mod tofu;
 
 use asl_types::{
     error::AslError,
@@ -30,6 +31,75 @@ pub use history::RecordHistory;
 pub use proof_response::serve_local_identity_proof;
 pub use publisher::{AvatarReference, ProfileConfiguration, ProfilePublisher};
 pub use session::{DeviceAdmissionError, DeviceSession};
+pub(crate) use tofu::TofuIdentityResolver;
+
+pub(crate) enum AdmissionResolver {
+    Chain(Box<crate::chain::DurableIdentityResolver>),
+    Tofu(TofuIdentityResolver),
+}
+
+impl AdmissionResolver {
+    pub(crate) fn chain_id(&self) -> u64 {
+        match self {
+            Self::Chain(resolver) => resolver.deployment().chain_id,
+            Self::Tofu(_) => 0,
+        }
+    }
+
+    pub(crate) fn is_tofu(&self) -> bool {
+        matches!(self, Self::Tofu(_))
+    }
+
+    pub(crate) fn tofu_mut(&mut self) -> Option<&mut TofuIdentityResolver> {
+        match self {
+            Self::Tofu(resolver) => Some(resolver),
+            Self::Chain(_) => None,
+        }
+    }
+
+    pub(crate) fn chain(&self) -> Option<&crate::chain::DurableIdentityResolver> {
+        match self {
+            Self::Chain(resolver) => Some(resolver.as_ref()),
+            Self::Tofu(_) => None,
+        }
+    }
+
+    pub(crate) fn chain_mut(&mut self) -> Option<&mut crate::chain::DurableIdentityResolver> {
+        match self {
+            Self::Chain(resolver) => Some(resolver.as_mut()),
+            Self::Tofu(_) => None,
+        }
+    }
+
+    pub(crate) fn local_identity_is_current(&self, agent: AgentId, now_ms: u64) -> bool {
+        match self {
+            Self::Chain(resolver) => resolver.local_identity_is_current(now_ms / 1_000),
+            Self::Tofu(resolver) => resolver.local_identity_is_current(agent),
+        }
+    }
+
+    pub(crate) fn clear_local_identity(&mut self) {
+        if let Self::Chain(resolver) = self {
+            resolver.clear_local_identity();
+        }
+    }
+}
+
+impl IdentityResolver for AdmissionResolver {
+    fn interface_version(&self) -> u16 {
+        match self {
+            Self::Chain(resolver) => resolver.interface_version(),
+            Self::Tofu(resolver) => resolver.interface_version(),
+        }
+    }
+
+    fn resolve(&mut self, agent: AgentId, now_secs: u64) -> IdentityResolution {
+        match self {
+            Self::Chain(resolver) => resolver.resolve(agent, now_secs),
+            Self::Tofu(resolver) => resolver.resolve(agent, now_secs),
+        }
+    }
+}
 
 /// Verified for this call's local resolver state. A cached value does not
 /// replace resolving fresh state again when a network connection is admitted.

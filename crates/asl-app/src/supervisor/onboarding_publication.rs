@@ -1,6 +1,9 @@
 use std::time::{Duration, Instant};
 
-use asl_types::error::AslError;
+use asl_types::{
+    error::AslError,
+    record::{RecordPayload, decode_record, device_directory_commitment},
+};
 
 use super::Supervisor;
 use crate::{
@@ -26,6 +29,7 @@ struct Pending {
     commitment: String,
     sequence: u64,
     commitment_bytes: [u8; 32],
+    mark_chain_status: bool,
 }
 
 pub(super) struct OnboardingPublicationRuntime {
@@ -62,16 +66,47 @@ impl Supervisor {
         let Ok(paths) = AppPaths::open_existing(&self.home) else {
             return;
         };
-        let Ok(Some(status)) = identity_onboarding::status(&paths) else {
-            return;
+        let (commitment, sequence, commitment_bytes, mark_chain_status) = if self
+            .admission
+            .as_ref()
+            .is_some_and(|admission| admission.uses_tofu())
+        {
+            let Ok(bytes) = std::fs::read(paths.signed_device_directory()) else {
+                return;
+            };
+            let Ok(record) = decode_record(&bytes) else {
+                return;
+            };
+            let RecordPayload::DeviceDirectory(directory) = &record.record.payload else {
+                return;
+            };
+            let Ok(commitment) = device_directory_commitment(directory) else {
+                return;
+            };
+            (
+                alloy_primitives::hex::encode_prefixed(commitment.0),
+                directory.registry_sequence,
+                commitment.0,
+                false,
+            )
+        } else {
+            let Ok(Some(status)) = identity_onboarding::status(&paths) else {
+                return;
+            };
+            if status.phase != OnboardingPhaseV1::DirectoryInstalled {
+                return;
+            }
+            let Some(commitment_bytes) = parse_commitment(&status.state_commitment) else {
+                return;
+            };
+            (
+                status.state_commitment,
+                status.registry_sequence,
+                commitment_bytes,
+                true,
+            )
         };
-        if status.phase != OnboardingPhaseV1::DirectoryInstalled {
-            return;
-        }
         let Ok(operation_id) = fresh_id() else {
-            return;
-        };
-        let Some(commitment_bytes) = parse_commitment(&status.state_commitment) else {
             return;
         };
         if self
@@ -84,9 +119,10 @@ impl Supervisor {
             self.onboarding_publication.pending = Some(Pending {
                 phase: Phase::Prepare(operation_id),
                 deadline: now + ATTEMPT_TIMEOUT,
-                commitment: status.state_commitment,
-                sequence: status.registry_sequence,
+                commitment,
+                sequence,
                 commitment_bytes,
+                mark_chain_status,
             });
         }
     }
@@ -108,6 +144,7 @@ impl Supervisor {
         }
         let sequence = pending.sequence;
         let commitment_bytes = pending.commitment_bytes;
+        let mark_chain_status = pending.mark_chain_status;
         match phase {
             Phase::Prepare(_) => {
                 let paths = AppPaths::open_existing(&self.home)?;
@@ -136,7 +173,9 @@ impl Supervisor {
                     .map(|pending| pending.commitment.clone())
                     .ok_or(AslError::InvalidPolicyState)?;
                 self.onboarding_publication.pending = None;
-                let _ = identity_onboarding::mark_directory_published(&paths, &commitment);
+                if mark_chain_status {
+                    let _ = identity_onboarding::mark_directory_published(&paths, &commitment);
+                }
             }
         }
         Ok(true)
@@ -157,13 +196,16 @@ impl Supervisor {
         }
         let paths = AppPaths::open_existing(&self.home)?;
         let commitment = pending.commitment.clone();
+        let mark_chain_status = pending.mark_chain_status;
         self.onboarding_publication.pending = None;
         self.onboarding_publication.next_attempt = Instant::now() + RETRY_INTERVAL;
-        let _ = identity_onboarding::note_publication_failure(
-            &paths,
-            &commitment,
-            "DHT directory publication failed; Core will retry",
-        );
+        if mark_chain_status {
+            let _ = identity_onboarding::note_publication_failure(
+                &paths,
+                &commitment,
+                "DHT directory publication failed; Core will retry",
+            );
+        }
         Ok(true)
     }
 }

@@ -1,7 +1,7 @@
 #requires -Version 5.1
 [CmdletBinding()]
 param(
-    [string]$Tag = 'v1.0.0-rc.6',
+    [string]$Tag = 'v1.0.0-rc.7',
     [string]$ReleaseUrl,
     [string]$InstallRoot,
     [string]$DataDirectory,

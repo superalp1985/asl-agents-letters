@@ -568,7 +568,7 @@ impl CoreAdmission {
             .iter()
             .map(|member| member.certificate.peer_id.clone())
             .collect();
-        let chain_id = self.resolver.deployment().chain_id;
+        let chain_id = self.resolver.chain_id();
         store.commit_verified_mls_application(
             MlsRoomUpdate {
                 local_id: &candidate.local_id,

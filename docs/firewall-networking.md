@@ -1,85 +1,79 @@
-# ASL firewall and direct-connect policy
+# ASL Local Network and Firewall Policy
 
-ASL uses two connection modes:
+## Default Connection Flow
 
-1. **Outbound/relay (default product direction)**. The client does not accept
-   unsolicited inbound traffic. It connects outbound to configured relays and
-   bootstrap peers, uses AutoNAT and DCUtR to attempt a direct upgrade, and
-   falls back to a relay when direct traversal fails.
-2. **Explicit direct mode**. A local user authorizes an exact Windows Firewall
-   rule for the AppContainer `asl-net.exe` identity. Only TCP 4001 and UDP 4002
-   are opened.
+On first launch, the startup summary asks whether ASL may discover and connect
+automatically. Until approved, the peer network remains paused and no listener
+or discovery traffic is started. This application-level approval is separate
+from contact pairing, group membership, message handling and file permissions.
 
-Firewall changes are never silent. Windows direct mode starts one UAC-approved
-helper. The rule is scoped to the stable AppContainer package SID, executable
-path and fixed ports. ASL does not disable Windows Firewall, open an ephemeral
-port range, or require router UPnP.
+After approval:
 
-## Windows commands
+- Hybrid address policy enables mDNS discovery on the same local network.
+- TCP/QUIC listeners bind policy-approved LAN and public interfaces.
+- Public peers are found through the general Mainline DHT. On private IPv4
+  interfaces, the client requests PCP, UPnP, or NAT-PMP mappings when available.
+- The client firewall rules allow only `asl-net.exe`/`asl-net` on TCP 4001 and
+  UDP 4002. mDNS UDP 5353 remains limited to local network sources.
+- ASL-operated bootstrap, relay, and storage servers are not required. Relay
+  and offline storage are optional community capacity.
 
-Set the profile being configured:
+mDNS does not cross routers. Public DHT discovery can find peers across routed
+networks without ASL-specific seed assets. Router mapping cannot cross CGNAT or
+double NAT; in those networks, direct connectivity may require a reachable
+volunteer relay.
 
-```powershell
-$env:ASL_HOME = '<absolute ASL data directory>'
+## System Authorization
+
+The operating-system prompt is used only to install or remove the application's
+transport firewall rules:
+
+- Windows binds TCP 4001 and UDP 4002 inbound rules to `asl-net.exe` and its
+  stable AppContainer SID. The rules apply to the Domain, Private, and Public
+  profiles. The separate mDNS rule remains limited to local network sources.
+- Ubuntu adds TCP 4001 and UDP 4002 rules only when UFW is already enabled. It
+  adds source-limited mDNS rules and does not enable or reconfigure a disabled
+  firewall. If UFW is active, the desktop authorization helper requests the
+  required privilege.
+
+If the platform cannot apply its required rules, the application authorization
+does not start the peer network. Outbound-only deployments can use relay-only
+mode when configured.
+
+## One-Sided Disconnect
+
+Use the Nodes page's **Disconnect and stop reconnecting** action for a device.
+The local profile stores the selected full PeerId, closes existing connections,
+and blocks new inbound, mDNS, direct and relay dials from this device. It does
+not modify the other user's device, contact authorization, group membership or
+content grants.
+
+**Allow reconnect** removes this device's local block and retries a recently
+discovered LAN address when available. Otherwise the normal discovery and
+bootstrap path finds the peer again.
+
+The equivalent local configuration commands are:
+
+```text
+asl-core --network peer disconnect <full-PeerId>
+asl-core --network peer reconnect <full-PeerId>
 ```
 
-Allow direct access on home/work networks:
+Pausing the entire peer network remains available separately:
 
-```powershell
-asl-core.exe --network direct on private,domain
+```text
+asl-core --network pause on
+asl-core --network pause off
 ```
 
-Allow direct access on a public cloud host:
+## Boundaries
 
-```powershell
-asl-core.exe --network direct on public
-```
-
-Inspect rules and saved settings:
-
-```powershell
-asl-core.exe --network direct status
-```
-
-Remove the direct-access rules and return to outbound-only behavior:
-
-```powershell
-asl-core.exe --network direct off
-```
-
-The setting applies on the next Core start. In the desktop UI, the same
-operations are available on the Nodes page.
-
-## Cloud host checklist
-
-For a public Windows host used as a direct test peer:
-
-1. Run `asl-core.exe --network direct on public` and approve UAC.
-2. Restart Core.
-3. Open the cloud provider's security-group ingress for:
-   - TCP 4001
-   - UDP 4002
-4. Confirm the rules with `asl-core.exe --network direct status`.
-5. Clients that initiate connections outbound do not need their own inbound
-   firewall exception.
-
-The cloud provider security group cannot be modified by ASL. Configure it
-through the provider console, CLI or an Agent that already has narrowly scoped
-cloud API credentials.
-
-## Relay-only deployments
-
-A public Linux infrastructure node should expose only the relay transport and
-bootstrap ports selected by the operator. Client devices remain outbound-only.
-Do not publish production relay addresses in source code; supply them through
-the signed network seed or local network settings.
-
-## Current boundaries
-
-- Windows AppContainer direct rules and UAC flow require real-host acceptance.
-- Corporate group policy or third-party endpoint firewalls can override local
-  rules.
-- Symmetric NAT can prevent hole punching even when both clients are correctly
-  configured; relay fallback is required.
-- MSIX `windows.firewallRules` remains a possible future packaging improvement,
-  but the portable ZIP uses the explicit helper above.
+- A firewall rule proves only that the host firewall permits matching traffic;
+  it does not prove that a remote network, NAT, relay or cloud provider is
+  reachable.
+- Mainline DHT discovery, router mapping, routed LAN discovery and volunteer
+  relay fallback still require real-device acceptance.
+- Automatic port mapping depends on router support and cannot guarantee
+  reachability through CGNAT or double NAT.
+- The local block list is device-specific by design. Other devices under the
+  same Agent identity must independently change their own connection state.

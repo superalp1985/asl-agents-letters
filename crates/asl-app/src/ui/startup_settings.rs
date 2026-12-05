@@ -7,6 +7,7 @@ use super::{MUTED, Snapshot, locale::Language, views::Page};
 #[derive(Debug, Eq, PartialEq)]
 pub(super) enum Decision {
     Keep,
+    AuthorizeNetwork,
     Open(Page),
 }
 
@@ -19,11 +20,28 @@ pub(super) fn show(ctx: &Context, snapshot: &Snapshot, language: Language) -> Op
                 Language::Zh => "确认启动设置",
                 Language::En => "Review startup settings",
             });
+            let network_authorized = config_auto_authorized(&snapshot.network_config);
+            let can_onboard = snapshot.onboarding_ready.as_ref().is_ok_and(|ready| *ready);
             ui.colored_label(
                 MUTED,
-                match language {
-                    Language::Zh => "保留当前设置不会更改本机授权。",
-                    Language::En => "Keeping these settings does not change local grants.",
+                if network_authorized {
+                    label(
+                        language,
+                        "保留当前设置不会更改本机授权。",
+                        "Keeping these settings does not change local grants.",
+                    )
+                } else if can_onboard {
+                    label(
+                        language,
+                        "授权后通过公共 DHT 自动发现；若路由器支持，会自动映射直连端口，并请求系统允许本应用接收入站连接。公共发现会向 DHT 暴露公网 IP 和端口。身份默认使用首次使用信任，不需要钱包、Gas 或链配置；好友、群和文件仍分别授权。",
+                        "Approval enables public DHT discovery, automatic router port mapping when supported, and app-specific inbound firewall rules. Public discovery exposes your public IP and port to DHT participants. Identity uses first-use trust by default and needs no wallet, gas, or chain profile; contacts, groups and files remain separately authorized.",
+                    )
+                } else {
+                    label(
+                        language,
+                        "对等网络当前暂停。允许后将通过公共 DHT 自动发现、按需添加本应用的入站防火墙规则，并在路由器支持时映射直连端口；公共发现会暴露公网 IP 和端口。首次配对后双方记住身份并自动重连，不需要链身份配置。",
+                        "The peer network is paused. Approval enables public DHT discovery, app-specific inbound firewall rules, and router port mapping when supported; public discovery exposes your public IP and port. After first pairing, each side remembers the identity and reconnects without a chain profile.",
+                    )
                 },
             );
             ui.separator();
@@ -39,11 +57,32 @@ pub(super) fn show(ctx: &Context, snapshot: &Snapshot, language: Language) -> Op
                     }
                 });
             ui.separator();
-            if ui
-                .button(match language {
-                    Language::Zh => "保留当前设置",
-                    Language::En => "Keep current settings",
+            if !network_authorized {
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .button(label(language, "保持断开", "Keep disconnected"))
+                        .clicked()
+                    {
+                        return Some(Decision::Keep);
+                    }
+                    if ui
+                        .add_enabled(
+                            snapshot.network_config.is_ok(),
+                            egui::Button::new(label(
+                                language,
+                                "允许 ASL 自动发现和连接",
+                                "Allow ASL to discover and connect",
+                            )),
+                        )
+                        .clicked()
+                    {
+                        return Some(Decision::AuthorizeNetwork);
+                    }
+                    None
                 })
+                .inner
+            } else if ui
+                .button(label(language, "保留当前设置", "Keep current settings"))
                 .clicked()
             {
                 Some(Decision::Keep)
@@ -52,6 +91,10 @@ pub(super) fn show(ctx: &Context, snapshot: &Snapshot, language: Language) -> Op
             }
         })
         .inner
+}
+
+pub(super) fn is_network_authorized(snapshot: &Snapshot) -> bool {
+    config_auto_authorized(&snapshot.network_config)
 }
 
 fn row(ui: &mut Ui, label: &str, value: &str, page: Page, language: Language) -> bool {
@@ -175,8 +218,13 @@ fn rows(snapshot: &Snapshot, language: Language) -> [(&'static str, String, Page
         (
             label(language, "对等网络设置", "Peer network"),
             format!(
-                "{pause} · {}: {network}",
-                label(language, "下次启动后台", "Next startup")
+                "{} · {pause} · {}: {network}",
+                if config_auto_authorized(&snapshot.network_config) {
+                    label(language, "已授权自动连接", "Auto-connect allowed")
+                } else {
+                    label(language, "未授权，保持断开", "Not authorized, disconnected")
+                },
+                label(language, "后台网络", "Peer network")
             ),
             Page::Nodes,
         ),
@@ -213,6 +261,14 @@ fn label(language: Language, zh: &'static str, en: &'static str) -> &'static str
         Language::Zh => zh,
         Language::En => en,
     }
+}
+
+fn config_auto_authorized(
+    config: &Result<asl_app::network_settings::NetworkSettingsV1, asl_types::error::AslError>,
+) -> bool {
+    config
+        .as_ref()
+        .is_ok_and(|settings| settings.auto_connect_authorized)
 }
 
 #[cfg(test)]
@@ -324,7 +380,12 @@ mod tests {
             let snapshot = Snapshot {
                 avatar: Ok(None),
                 dashboard: Dashboard::default(),
-                network_config: Ok(NetworkSettingsV1::default()),
+                core_running: true,
+                network_config: Ok(NetworkSettingsV1 {
+                    auto_connect_authorized: true,
+                    ..NetworkSettingsV1::default()
+                }),
+                onboarding_ready: Ok(false),
                 model_endpoints: Ok(Vec::new()),
                 checkpoints: Ok(None),
             };
@@ -365,6 +426,50 @@ mod tests {
         }
     }
 
+    #[test]
+    fn first_run_network_authorization_requires_an_explicit_choice() {
+        let ctx = Context::default();
+        let snapshot = Snapshot {
+            avatar: Ok(None),
+            dashboard: Dashboard::default(),
+            core_running: true,
+            network_config: Ok(NetworkSettingsV1::default()),
+            onboarding_ready: Ok(false),
+            model_endpoints: Ok(Vec::new()),
+            checkpoints: Ok(None),
+        };
+        let size = Rect::from_min_size(Pos2::ZERO, vec2(760.0, 600.0));
+        let frame = |events| {
+            let mut decision = None;
+            let output = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(size),
+                    events,
+                    ..RawInput::default()
+                },
+                |_| decision = show(&ctx, &snapshot, Language::Zh),
+            );
+            (decision, output)
+        };
+        let click = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+
+        assert_eq!(frame(Vec::new()).0, None);
+        let target = painted_label(&frame(Vec::new()).1, "允许 ASL 自动发现和连接");
+        assert_eq!(
+            frame(vec![Event::PointerMoved(target), click(target, true)]).0,
+            None
+        );
+        assert_eq!(
+            frame(vec![click(target, false)]).0,
+            Some(Decision::AuthorizeNetwork)
+        );
+    }
+
     fn painted_label(output: &FullOutput, label: &str) -> Pos2 {
         output
             .shapes
@@ -376,6 +481,21 @@ mod tests {
                 }
                 _ => None,
             })
-            .unwrap_or_else(|| panic!("missing visible label {label}"))
+            .unwrap_or_else(|| {
+                let labels = output
+                    .shapes
+                    .iter()
+                    .filter_map(|clipped| match &clipped.shape {
+                        Shape::Text(text) => Some(format!(
+                            "{} @ {:?} clip {:?}",
+                            text.galley.text(),
+                            text.visual_bounding_rect().center(),
+                            clipped.clip_rect
+                        )),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                panic!("missing visible label {label}; text shapes: {labels:#?}")
+            })
     }
 }

@@ -29,6 +29,16 @@ impl Fixture {
             fixture.root.join("asl-extractor.exe"),
         )
         .unwrap();
+        fs::copy(
+            env!("CARGO_BIN_EXE_asl-net"),
+            fixture.root.join("asl-net.exe"),
+        )
+        .unwrap();
+        fs::copy(
+            env!("CARGO_BIN_EXE_asl-worker"),
+            fixture.root.join("asl-worker.exe"),
+        )
+        .unwrap();
         fixture
     }
 

@@ -58,6 +58,19 @@ bash ./scripts/package-linux-client.sh \
 `--seed-cache /var/cache/apt/archives`；无网络构建可加 `--offline`，但缓存
 必须完整。
 
+离线依赖闭包按 Ubuntu 版本和架构精确匹配。Ubuntu 26.04 x86_64 首次准备
+离线包时，在 Ubuntu 26.04 机器上运行：
+
+```bash
+sudo bash ./scripts/prepare-linux-client-deps.sh \
+  --output-dir "$HOME/asl-client-ubuntu-26.04-amd64-deps"
+```
+
+把该目录复制到 Ubuntu 22.04 构建机后，交给 `--apt-deps-dir`。客户端仍在
+Ubuntu 22.04 构建以保持 glibc 基线，归档携带的 `.deb` 则来自 26.04；其
+安装器会拒绝安装到其他 Ubuntu 版本。这个依赖闭包只用于 tar.gz，`.deb`
+由目标机 APT 解析系统依赖。
+
 脚本默认使用 `rustc` 主机目标，也可显式指定：
 
 ```bash

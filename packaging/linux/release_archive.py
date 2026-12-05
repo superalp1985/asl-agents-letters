@@ -179,6 +179,10 @@ def verify_metadata(
         or isinstance(build.get("source_date_epoch"), bool)
         or not isinstance(build.get("source_date_epoch"), int)
         or not 315532800 <= build["source_date_epoch"] <= 4354819198
+        or (
+            "source_dirty" in build
+            and not isinstance(build.get("source_dirty"), bool)
+        )
         or not isinstance(sbom, dict)
         or sbom.get("bomFormat") != "CycloneDX"
         or sbom.get("specVersion") != "1.6"

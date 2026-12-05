@@ -19,10 +19,44 @@ pub(super) fn show(
     action: &mut Option<LocalAction>,
 ) {
     ui.label(RichText::new(label(language, "网络隐私", "Network privacy")).strong());
+    let authorized = config
+        .as_ref()
+        .is_ok_and(|settings| settings.auto_connect_authorized);
+    if !authorized {
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(label(
+                language,
+                "允许 ASL 自动发现并连接",
+                "Allow ASL to discover and connect automatically",
+            ))
+            .strong(),
+        );
+        ui.colored_label(
+            MUTED,
+            label(
+                language,
+                "一次授权后通过公共 Mainline DHT 自动发现节点；公网发现会向 DHT 参与者暴露公网 IP 和端口。路由器支持 PCP、UPnP 或 NAT-PMP 时自动映射直连端口，并请求系统允许本应用接收入站连接。中继是可选路径，不要求 ASL 专用服务器。若发行包含链身份配置，会自动完成登记；自付可能消耗链原生 Gas。",
+                "One approval enables public Mainline DHT discovery; this exposes your public IP and port to DHT participants. ASL maps direct ports through PCP, UPnP, or NAT-PMP when supported and requests app-specific inbound firewall rules. Relays are optional; no ASL-operated server is required. If the package includes chain identity settings, ASL completes registration; self-pay may spend native chain gas.",
+            ),
+        );
+        if ui
+            .add_enabled(
+                enabled && action.is_none() && config.is_ok(),
+                Button::new(label(language, "允许并连接", "Allow and connect")),
+            )
+            .clicked()
+        {
+            *action = Some(LocalAction::new(
+                "network",
+                ["authorize".into(), "on".into()],
+            ));
+        }
+    }
     let mut pause = data.network_pause_requested;
     if ui
         .add_enabled(
-            enabled && action.is_none(),
+            enabled && authorized && action.is_none(),
             Checkbox::new(
                 &mut pause,
                 label(language, "暂停 ASL 对等网络", "Pause ASL peer network"),
@@ -36,12 +70,29 @@ pub(super) fn show(
             ["pause".into(), (if pause { "on" } else { "off" }).into()],
         ));
     }
+    if authorized
+        && ui
+            .add_enabled(
+                enabled && action.is_none(),
+                Button::new(label(
+                    language,
+                    "撤销自动连接授权",
+                    "Revoke automatic connection access",
+                )),
+            )
+            .clicked()
+    {
+        *action = Some(LocalAction::new(
+            "network",
+            ["authorize".into(), "off".into()],
+        ));
+    }
     ui.colored_label(
         MUTED,
         label(
             language,
-            "直连会向对端暴露 IP；中继仍能看到连接元数据。",
-            "Direct connections expose your IP. Relays still see connection metadata.",
+            "局域网直连会向同网段暴露私网地址；公共 DHT 参与者会看到公网 IP 和端口；中继可见连接元数据。",
+            "LAN direct links expose your private address; public DHT participants see your public IP and port; relays see connection metadata.",
         ),
     );
     let fixed = config
@@ -51,7 +102,7 @@ pub(super) fn show(
     let mut checked = fixed || data.force_relay_only;
     if ui
         .add_enabled(
-            enabled && action.is_none() && !fixed && (checked || can_enable),
+            enabled && authorized && action.is_none() && !fixed && (checked || can_enable),
             Checkbox::new(
                 &mut checked,
                 label(
@@ -106,24 +157,26 @@ pub(super) fn show(
         ui.horizontal_wrapped(|ui| {
             ui.label(label(language, "地址范围", "Address scope"));
             let mut scope = c.address_scope;
-            ComboBox::from_id_salt("asl-network-scope")
-                .selected_text(scope_label(language, scope))
-                .show_ui(ui, |ui| {
-                    for candidate in [
-                        NetworkAddressScopeV1::LoopbackOnly,
-                        NetworkAddressScopeV1::LanOnly,
-                        NetworkAddressScopeV1::InternetOnly,
-                        NetworkAddressScopeV1::Hybrid,
-                        NetworkAddressScopeV1::RelayOnly,
-                    ] {
-                        ui.selectable_value(
-                            &mut scope,
-                            candidate,
-                            scope_label(language, candidate),
-                        );
-                    }
-                });
-            if scope != c.address_scope {
+            ui.add_enabled_ui(authorized && enabled && action.is_none(), |ui| {
+                ComboBox::from_id_salt("asl-network-scope")
+                    .selected_text(scope_label(language, scope))
+                    .show_ui(ui, |ui| {
+                        for candidate in [
+                            NetworkAddressScopeV1::LoopbackOnly,
+                            NetworkAddressScopeV1::LanOnly,
+                            NetworkAddressScopeV1::InternetOnly,
+                            NetworkAddressScopeV1::Hybrid,
+                            NetworkAddressScopeV1::RelayOnly,
+                        ] {
+                            ui.selectable_value(
+                                &mut scope,
+                                candidate,
+                                scope_label(language, candidate),
+                            );
+                        }
+                    });
+            });
+            if authorized && scope != c.address_scope {
                 *action = Some(LocalAction::new(
                     "network",
                     ["scope".into(), scope_code(scope).into()],
@@ -142,151 +195,43 @@ pub(super) fn show(
         let mut input = ui
             .ctx()
             .data_mut(|data| data.get_temp::<String>(input_id).unwrap_or_default());
-        ui.horizontal_wrapped(|ui| {
-            ui.add_sized(
-                [360.0, 26.0],
-                TextEdit::singleline(&mut input).hint_text("/ip4/.../tcp/.../p2p/..."),
-            );
-            if ui
-                .add_enabled(
-                    !input.trim().is_empty(),
-                    Button::new(label(language, "添加", "Add")),
-                )
-                .clicked()
-            {
-                *action = Some(LocalAction::new(
-                    "network",
-                    ["bootstrap".into(), "add".into(), input.trim().into()],
-                ));
-            }
-            if ui
-                .add_enabled(
-                    !input.trim().is_empty(),
-                    Button::new(label(language, "移除", "Remove")),
-                )
-                .clicked()
-            {
-                *action = Some(LocalAction::new(
-                    "network",
-                    ["bootstrap".into(), "remove".into(), input.trim().into()],
-                ));
-            }
-        });
-        ui.ctx().data_mut(|data| data.insert_temp(input_id, input));
-        if c.address_scope != NetworkAddressScopeV1::RelayOnly {
-            let port_id = Id::new("asl-network-ports");
-            let mut ports = ui.ctx().data_mut(|data| {
-                data.get_temp::<(String, String)>(port_id)
-                    .unwrap_or_else(|| {
-                        (
-                            if c.tcp_port == 0 {
-                                "4001".to_owned()
-                            } else {
-                                c.tcp_port.to_string()
-                            },
-                            if c.quic_port == 0 {
-                                "4001".to_owned()
-                            } else {
-                                c.quic_port.to_string()
-                            },
-                        )
-                    })
-            });
-            let mut listen = c.listen_on_interfaces;
+        ui.add_enabled_ui(authorized && enabled && action.is_none(), |ui| {
             ui.horizontal_wrapped(|ui| {
+                ui.add_sized(
+                    [360.0, 26.0],
+                    TextEdit::singleline(&mut input).hint_text("/ip4/.../tcp/.../p2p/..."),
+                );
                 if ui
                     .add_enabled(
-                        enabled && action.is_none(),
-                        Checkbox::new(
-                            &mut listen,
-                            label(language, "监听外部连接", "Listen for external connections"),
-                        ),
+                        !input.trim().is_empty(),
+                        Button::new(label(language, "添加", "Add")),
                     )
-                    .changed()
+                    .clicked()
                 {
                     *action = Some(LocalAction::new(
                         "network",
-                        [
-                            "listen".into(),
-                            (if listen { "on" } else { "off" }).into(),
-                            ports.0.clone().into(),
-                            ports.1.clone().into(),
-                        ],
+                        ["bootstrap".into(), "add".into(), input.trim().into()],
                     ));
                 }
-                ui.label("TCP");
-                ui.add_sized([70.0, 26.0], TextEdit::singleline(&mut ports.0));
-                ui.label("QUIC");
-                ui.add_sized([70.0, 26.0], TextEdit::singleline(&mut ports.1));
+                if ui
+                    .add_enabled(
+                        !input.trim().is_empty(),
+                        Button::new(label(language, "移除", "Remove")),
+                    )
+                    .clicked()
+                {
+                    *action = Some(LocalAction::new(
+                        "network",
+                        ["bootstrap".into(), "remove".into(), input.trim().into()],
+                    ));
+                }
             });
-            ui.ctx().data_mut(|data| data.insert_temp(port_id, ports));
-            #[cfg(windows)]
-            {
-                let direct = c.listen_on_interfaces
-                    && c.tcp_port == asl_app::sandbox_profile::DIRECT_TCP_PORT
-                    && c.quic_port == asl_app::sandbox_profile::DIRECT_QUIC_PORT;
-                ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
-                    if direct {
-                        if ui
-                            .add_enabled(
-                                enabled && action.is_none() && !fixed && !data.force_relay_only,
-                                Button::new(label(language, "关闭直连", "Disable direct access")),
-                            )
-                            .clicked()
-                        {
-                            *action =
-                                Some(LocalAction::new("network", ["direct".into(), "off".into()]));
-                        }
-                    } else {
-                        if ui
-                            .add_enabled(
-                                enabled && action.is_none() && !fixed && !data.force_relay_only,
-                                Button::new(label(
-                                    language,
-                                    "允许专用网络直连",
-                                    "Allow private-network direct access",
-                                )),
-                            )
-                            .clicked()
-                        {
-                            *action = Some(LocalAction::new(
-                                "network",
-                                ["direct".into(), "on".into(), "private,domain".into()],
-                            ));
-                        }
-                        if ui
-                            .add_enabled(
-                                enabled && action.is_none() && !fixed && !data.force_relay_only,
-                                Button::new(label(
-                                    language,
-                                    "允许公网直连",
-                                    "Allow public-network direct access",
-                                )),
-                            )
-                            .clicked()
-                        {
-                            *action = Some(LocalAction::new(
-                                "network",
-                                ["direct".into(), "on".into(), "public".into()],
-                            ));
-                        }
-                    }
-                });
-                ui.colored_label(
-                    WARNING,
-                    label(
-                        language,
-                        "直连会请求一次管理员确认，只放行 asl-net.exe 的 TCP 4001 和 UDP 4002；需要重启后台。",
-                        "Direct access requests one administrator confirmation for asl-net.exe TCP 4001 and UDP 4002 only; restart Core afterward.",
-                    ),
-                );
-            }
-        }
+        });
+        ui.ctx().data_mut(|data| data.insert_temp(input_id, input));
         let mut groups = c.loopback_groups;
         if ui
             .add_enabled(
-                enabled && action.is_none(),
+                enabled && authorized && action.is_none(),
                 Checkbox::new(
                     &mut groups,
                     label(language, "启用群组网络", "Enable group networking"),

@@ -574,6 +574,7 @@ fn frame_info(frame: &WireFrame) -> Result<FrameInfo, AslError> {
         | WireFrame::PairingInvite(_)
         | WireFrame::PairingExchange(_)
         | WireFrame::GroupEnvelope(_)
+        | WireFrame::DirectMessage(_)
         | WireFrame::Expression(_)
         | WireFrame::ContextRequest(_)
         | WireFrame::ContextOffer(_)

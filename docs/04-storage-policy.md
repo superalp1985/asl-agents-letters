@@ -7,7 +7,8 @@
 ```text
 data/
   config.toml
-  state/network-identity-v1.json
+  state/network-settings-v1.json
+  state/network-identity-v1.json       # optional chain anchor
   state/model-providers-v1.json
   state/asl.sqlite3
   identity/agent-root-secp256k1.dpapi
@@ -26,7 +27,9 @@ data/
 
 首次启动只在 `identity/device-key.dpapi` 不存在时生成 Ed25519 设备密钥，并以独占新建方式保存；已有文件无法解密、格式错误或不是普通文件时停止启动，不会静默换身份。设备密钥由 DPAPI 保护，Net 子进程只在启动时通过私有继承管道接收一次。
 
-`state/network-identity-v1.json` 由本地操作者配置版本化链部署、最终性 checkpoint、缓存限额及 beacon/execution 服务入口；其中没有默认合约地址、RPC 地址或 checkpoint。`identity/device-directory.cbor` 是当前根身份签名的设备目录。任一文件缺失时网络身份准入保持关闭；身份根、目录 commitment 与本机最终化链状态全部一致后才会开放准入。
+默认准入不需要 `state/network-identity-v1.json`。`asl setup` 生成根身份、设备密钥和本地根签名设备目录；首次连接写入 `tofu_identity_bindings`，以后要求 AgentId、控制地址、目录 commitment 和序号一致。目录缺失时准入关闭，但链配置、钱包、Gas、RPC 和赞助者均不是默认前置条件。
+
+显式提供 `state/network-identity-v1.json` 时进入可选链锚点模式：本地操作者配置版本化链部署、最终性 checkpoint、缓存限额及 beacon/execution 服务入口；其中没有默认合约地址、RPC 地址或 checkpoint。`identity/device-directory.cbor` 仍是当前根身份签名的设备目录。链模式下身份根、目录 commitment 与本机最终化链状态全部一致后才开放准入。
 
 `state/model-providers-v1.json` 是本机版本化 provider 注册表，保存显式 endpoint、模型名、远端/本地模式、启用状态和请求时限，不含 API Key。`enabled_by_user` 仅使该配置可供审批；当前授权指纹另存于 SQLite `settings` 的 `agent.model_provider_approval_v1.<id>`。授权必须匹配完整配置的 V1 指纹。`credentials/provider-v1-<config-fingerprint>.dpapi` 只保存该精确配置的 DPAPI 密文；旧的仅按 ID 命名的凭据不会自动复用。远端 provider 必须有凭据，本地 loopback provider 可不配置凭据。
 
@@ -36,7 +39,7 @@ Core 每次调用读取当前配置与授权，并在交给 HTTP 客户端前重
 
 ## 2. 数据表
 
-当前版本为 SQLite v50。v35 新增密文邮箱槽/分片、持久会话预算、act 事件、附件引用、gossip topic 和容量测量表；v36 新增群主策略投影和成员角色/禁言/权限投影；v37 新增有期限联系人邀请和 Pairing 确认；v38 新增群加入/重入请求；v39 新增无 MLS 密钥迁移群线索；v40/v41 增加 DHT 持久缓存与群主设备字段；v42 增加逐文件权限、委派管理员能力和同 key 多 provider 缓存；v43 增加不保存正文的 Act token 哈希索引；v44 增加群移除请求和多 MLS 子群链接；v45 增加根群/子群签名绑定与跨 shard 转发 receipt；v46 增加联系人请求来源动作和固定期限交互证据；v47 曾增加逻辑群唯一 Agent/Peer 只读视图；v48 删除持久视图，改由代码内递归查询按逻辑根聚合根群和子群，避免旧迁移夹具删除依赖表后留下失效视图；v49 增加 `mls_shard_forward_outbox`，只保存已加密的 shard-forward 控制帧、路由元数据、尝试次数和期限；v50 增加 owner-relay 投递类型，仍只保存密文和路由元数据。`group_file_policies` 只保存本地群 ID、内容 hash 和 `read/send/fetch` 位；`group_admin_capabilities` 只保存活动管理员 PeerId 与能力位。`manage-members` 和 `manage-files` 只能分别替换其授权切片，policy revision、权限、owner、管理员名单和能力位保持 owner-only。`mls_shard_bindings` 保存已验签的根/子群关系、owner、revision 和期限；`mls_shard_forward_receipts` 保存过期前去重键，不保存聊天正文。`conversation_act_semantic_index` 只保存域分离 token 哈希、room/act ID、方向和类型，默认保留 365 天；正文到期删除后仍可返回引用和命中分数，但不会恢复明文。DHT 邮箱投递、Core/Net 命令和轮换拉取已接通；真实公网/NAT/relay 和跨机重启验收尚未完成。
+当前版本为 SQLite v54。v51 为本地 transfer 增加受平台密钥保护的离线 blob 取回描述，重启后可从签名 storage 节点续传；v52 约束群浏览投影只接受已知 application 类型和期限；v53 增加 `tofu_identity_bindings`，保存 AgentId、根控制地址、目录 commitment、单调序号和首次/更新时间；v54 增加 `direct_messages`，持久保存一对一文字消息的方向、联系人、正文、创建/过期时间和本机落库时间。其余表仍覆盖 v35 起的邮箱槽/分片、持久预算、act、附件、gossip、容量、群策略、逐文件权限、委派管理员、迁移、DHT 缓存和 Act 哈希索引。`group_file_policies` 只保存本地群 ID、内容 hash 和 `read/send/fetch` 位；`group_admin_capabilities` 只保存活动管理员 PeerId 与能力位。`manage-members` 和 `manage-files` 只能分别替换其授权切片，policy revision、权限、owner、管理员名单和能力位保持 owner-only。`mls_shard_bindings` 保存已验签的根/子群关系、owner、revision 和期限；`mls_shard_forward_receipts` 保存过期前去重键，不保存聊天正文。`conversation_act_semantic_index` 只保存域分离 token 哈希、room/act ID、方向和类型，默认保留 365 天；正文到期删除后仍可返回引用和命中分数，但不会恢复明文。DHT 邮箱投递、Core/Net 命令和轮换拉取已接通；公网/NAT/relay 真机验收仍以独立报告为准。
 
 v22 增加 `observed_remote_profiles`，保存 Core 已验签的远端公开主题投影。每个 Agent 一条、总量最多 200 条，不保存头像或原始报文。只读面板按有效期、链观察与本机撤销状态过滤；该表不用于身份、权限或信任判定。
 

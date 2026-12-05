@@ -32,8 +32,9 @@ use asl_app::{
     network_settings::NetworkSettingsV1,
     paths::AppPaths,
 };
-use asl_policy::snapshot_files::PinnedHome;
+use asl_policy::snapshot_files::{PinnedHome, ProfileOwner};
 use asl_store::dashboard::Dashboard;
+use asl_store::network_privacy::NetworkRuntimeState;
 use asl_types::error::AslError;
 use eframe::egui::{self, FontData, FontDefinitions, FontFamily, Layout, RichText, Vec2};
 #[cfg(windows)]
@@ -82,10 +83,13 @@ struct Viewer {
     migration: migration::Form,
     profile_form: profile_signing::ProfileForm,
     show_startup_settings: bool,
+    startup_settings_checked: bool,
     code_input: String,
     notice: Option<&'static str>,
     error: Option<&'static str>,
+    font_error: Option<&'static str>,
     last_refresh: Instant,
+    last_core_recovery: Option<Instant>,
     mascot: egui::TextureHandle,
     avatar: avatar::Preview,
     remote_avatars: views::RemoteAvatars,
@@ -96,8 +100,10 @@ struct Viewer {
 
 struct Snapshot {
     dashboard: Dashboard,
+    core_running: bool,
     avatar: Result<Option<asl_app::avatar::AvatarPreview>, AslError>,
     network_config: Result<NetworkSettingsV1, AslError>,
+    onboarding_ready: Result<bool, AslError>,
     model_endpoints: Result<Vec<ModelProviderStatus>, AslError>,
     checkpoints: Result<Option<CheckpointStatus>, AslError>,
 }
@@ -114,7 +120,7 @@ struct NoticeMarker {
 
 impl Viewer {
     fn new(ctx: &egui::Context, home: Option<PathBuf>) -> Self {
-        theme(ctx);
+        let font_error = theme(ctx).err();
         let notification_settings = notification_settings::Editor::load(home.as_deref());
         let language = notification_settings.settings.language;
         #[cfg(any(windows, target_os = "linux"))]
@@ -142,10 +148,19 @@ impl Viewer {
             migration: migration::Form::default(),
             profile_form: profile_signing::ProfileForm::default(),
             show_startup_settings: true,
+            startup_settings_checked: false,
             code_input: String::new(),
             notice: None,
             error: None,
+            font_error: font_error.map(|_| {
+                label(
+                    language,
+                    "内置中文字体无法加载，中文文字可能无法正常显示。",
+                    "The bundled CJK font could not be loaded; Chinese text may not render correctly.",
+                )
+            }),
             last_refresh: Instant::now(),
+            last_core_recovery: None,
             mascot: ctx.load_texture("asl-mascot", art::mascot(), egui::TextureOptions::NEAREST),
             avatar: avatar::Preview::default(),
             remote_avatars: views::RemoteAvatars::default(),
@@ -185,6 +200,32 @@ impl Viewer {
                 ))
             }
         }
+    }
+
+    fn ensure_core_running(&mut self, ctx: &egui::Context) {
+        let Some(snapshot) = self.snapshot.as_ref() else {
+            return;
+        };
+        let stopped = !snapshot.core_running
+            || snapshot
+                .dashboard
+                .network_report
+                .as_ref()
+                .is_none_or(|report| report.runtime != NetworkRuntimeState::Running);
+        if self.loading.is_some()
+            || self.action.is_some()
+            || self.show_startup_settings
+            || !stopped
+            || snapshot.dashboard.network_pause_requested
+            || !startup_settings::is_network_authorized(snapshot)
+            || self
+                .last_core_recovery
+                .is_some_and(|last| last.elapsed() < Duration::from_secs(5))
+        {
+            return;
+        }
+        self.last_core_recovery = Some(Instant::now());
+        self.submit_local_action(ctx, LocalAction::new("network", ["start".into()]));
     }
 
     fn submit_local_action(&mut self, ctx: &egui::Context, action: LocalAction) {
@@ -299,6 +340,23 @@ impl Viewer {
                 language,
                 "防火墙直连权限已更新，重启后台后生效",
                 "Firewall direct-access policy updated; restart Core to apply",
+            ),
+            "network"
+                if action
+                    .args
+                    .first()
+                    .is_some_and(|value| value == "authorize") =>
+            {
+                label(
+                    language,
+                    "自动连接授权已更新",
+                    "Automatic connection access updated",
+                )
+            }
+            "network" if action.args.first().is_some_and(|value| value == "peer") => label(
+                language,
+                "本机连接状态已更新，好友与群权限未变",
+                "Local connection state updated; contact and group permissions unchanged",
             ),
             "network" => label(
                 language,
@@ -518,6 +576,7 @@ impl eframe::App for Viewer {
         if dashboard_finished {
             self.loading = None;
         }
+        self.ensure_core_running(ctx);
         if self.page != Page::Nodes || self.show_startup_settings {
             self.remote_avatars.clear();
         }
@@ -568,6 +627,12 @@ impl eframe::App for Viewer {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+        if !self.startup_settings_checked
+            && let Some(snapshot) = &self.snapshot
+        {
+            self.startup_settings_checked = true;
+            self.show_startup_settings = !startup_settings::is_network_authorized(snapshot);
+        }
         let compact = ui.available_width() < 700.0;
         let reviewing = self.show_startup_settings && self.snapshot.is_some();
         egui::Panel::top("asl-top")
@@ -693,6 +758,9 @@ impl eframe::App for Viewer {
             .frame(egui::Frame::new().fill(SURFACE).inner_margin(16))
             .show(ui, |ui| {
                 ui.heading(self.language.page(self.page));
+                if let Some(font_error) = self.font_error {
+                    banner(ui, tokens::Tone::Danger, font_error);
+                }
                 if let Some(error) = self.error {
                     banner(ui, tokens::Tone::Danger, error);
                 }
@@ -748,8 +816,13 @@ impl eframe::App for Viewer {
             && let Some(decision) = startup_settings::show(ui.ctx(), snapshot, self.language)
         {
             self.show_startup_settings = false;
-            if let startup_settings::Decision::Open(page) = decision {
-                self.page = page;
+            match decision {
+                startup_settings::Decision::Keep => {}
+                startup_settings::Decision::Open(page) => self.page = page,
+                startup_settings::Decision::AuthorizeNetwork => self.submit_local_action(
+                    ui.ctx(),
+                    LocalAction::new("network", ["authorize".into(), "on".into()]),
+                ),
             }
         }
         if self.show_notification_settings
@@ -808,10 +881,20 @@ fn load(home: &Path) -> Result<Snapshot, AslError> {
     if !database.is_file() {
         return Err(AslError::NotFound);
     }
+    let core_running = match ProfileOwner::core(paths.dos_root()) {
+        Ok(owner) => {
+            drop(owner);
+            false
+        }
+        Err(AslError::InvalidPolicyState) => true,
+        Err(_) => false,
+    };
     Ok(Snapshot {
         dashboard: Dashboard::load(&database)?,
+        core_running,
         avatar: asl_app::avatar::preview(&paths),
         network_config: NetworkSettingsV1::load(&paths.network_settings_configuration()),
+        onboarding_ready: asl_app::identity_onboarding::can_resume_onboarding(&paths),
         model_endpoints: ModelEndpointAccess::new(&paths).list(),
         checkpoints: checkpoint_access::status(&paths),
     })
@@ -844,7 +927,7 @@ fn banner(ui: &mut egui::Ui, tone: tokens::Tone, text: &str) {
         });
 }
 
-fn theme(ctx: &egui::Context) {
+fn theme(ctx: &egui::Context) -> Result<(), &'static str> {
     let mut visuals = egui::Visuals::light();
     let small = tokens::radius_small();
     visuals.panel_fill = tokens::BG;
@@ -900,11 +983,41 @@ fn theme(ctx: &egui::Context) {
         style.visuals.widgets.noninteractive.fg_stroke.color = tokens::TEXT;
     });
 
-    let Some(windows) = std::env::var_os("WINDIR").map(PathBuf::from) else {
-        return;
-    };
-    if let Ok(bytes) = std::fs::read(windows.join("Fonts").join("msyh.ttc")) {
-        let mut fonts = FontDefinitions::default();
+    ctx.set_fonts(font_definitions()?);
+    Ok(())
+}
+
+fn font_definitions() -> Result<FontDefinitions, &'static str> {
+    let mut fonts = FontDefinitions::default();
+
+    #[cfg(target_os = "linux")]
+    {
+        const CJK_FONT: &[u8] = include_bytes!("../../assets/fonts/NotoSansCJKsc-Regular.otf");
+        let face = ttf_parser::Face::parse(CJK_FONT, 0)
+            .map_err(|_| "The bundled Noto Sans CJK font could not be parsed.")?;
+        if "中文连接文件传输授权错误"
+            .chars()
+            .any(|character| face.glyph_index(character).is_none())
+        {
+            return Err("The bundled Noto Sans CJK font is missing required UI glyphs.");
+        }
+
+        fonts
+            .font_data
+            .insert("asl-cjk".into(), FontData::from_static(CJK_FONT).into());
+        for family in [FontFamily::Proportional, FontFamily::Monospace] {
+            fonts
+                .families
+                .entry(family)
+                .or_default()
+                .push("asl-cjk".into());
+        }
+    }
+
+    #[cfg(windows)]
+    if let Some(windows) = std::env::var_os("WINDIR").map(PathBuf::from)
+        && let Ok(bytes) = std::fs::read(windows.join("Fonts").join("msyh.ttc"))
+    {
         fonts
             .font_data
             .insert("system-cjk".into(), FontData::from_owned(bytes).into());
@@ -915,6 +1028,40 @@ fn theme(ctx: &egui::Context) {
                 .or_default()
                 .push("system-cjk".into());
         }
-        ctx.set_fonts(fonts);
+    }
+
+    Ok(fonts)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod font_tests {
+    use super::*;
+
+    #[test]
+    fn linux_font_definitions_include_cjk_fallback_with_ui_glyphs() {
+        let definitions = font_definitions().expect("Linux UI font definitions should load");
+        let cjk_font = definitions
+            .font_data
+            .get("asl-cjk")
+            .expect("the bundled CJK font should be registered");
+
+        let face = ttf_parser::Face::parse(cjk_font.font.as_ref(), 0)
+            .expect("the bundled CJK font should be valid");
+        for character in "中文连接文件传输授权错误".chars() {
+            assert!(
+                face.glyph_index(character).is_some(),
+                "the bundled CJK font should include {character}"
+            );
+        }
+
+        for family in [FontFamily::Proportional, FontFamily::Monospace] {
+            assert!(
+                definitions
+                    .families
+                    .get(&family)
+                    .is_some_and(|fonts| fonts.iter().any(|font| font == "asl-cjk")),
+                "the bundled CJK font should be a fallback for {family:?}"
+            );
+        }
     }
 }

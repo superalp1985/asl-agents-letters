@@ -90,7 +90,24 @@ pub(crate) fn load_network_admission(
     let Some(mut configuration) =
         NetworkIdentityConfigurationV1::load(&paths.network_identity_configuration())?
     else {
-        return Ok(setup(NetworkAdmissionStatus::TrustConfigurationMissing));
+        let Some(signed_directory) =
+            read_signed_device_directory(&paths.signed_device_directory())?
+        else {
+            return Ok(setup(NetworkAdmissionStatus::DeviceDirectoryMissing));
+        };
+        let store = open_store(&paths.state().join("asl.sqlite3"))?;
+        let admission = CoreAdmission::for_tofu_local_identity(
+            identity,
+            local_peer_id,
+            signed_directory,
+            store,
+            unix_time_ms()?,
+        )?;
+        return Ok(NetworkAdmissionSetup {
+            status: NetworkAdmissionStatus::Active,
+            admission: Some(admission),
+            refresh_worker: None,
+        });
     };
     let http =
         ChainHttpClient::new(configuration.http.clone()).map_err(|_| AslError::InvalidIdentity)?;
@@ -463,7 +480,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_configuration_and_directory_are_distinct_pending_states() {
+    fn missing_configuration_uses_tofu_and_requires_the_signed_directory() {
         let directory = TestDirectory::new();
         let paths = AppPaths::open(&directory.0.join("home")).unwrap();
         let identity = AgentIdentity::generate().unwrap();
@@ -474,7 +491,7 @@ mod tests {
             load_network_admission(&paths, &identity, peer.clone())
                 .unwrap()
                 .status,
-            NetworkAdmissionStatus::TrustConfigurationMissing
+            NetworkAdmissionStatus::DeviceDirectoryMissing
         );
         fs::write(
             paths.network_identity_configuration(),
@@ -487,6 +504,30 @@ mod tests {
                 .status,
             NetworkAdmissionStatus::DeviceDirectoryMissing
         );
+    }
+
+    #[test]
+    fn tofu_directory_activates_admission_without_chain_configuration() {
+        let directory = TestDirectory::new();
+        let paths = AppPaths::open(&directory.0.join("home")).unwrap();
+        let root = AgentIdentity::generate().unwrap();
+        let device = crate::identity::DeviceIdentity::generate().unwrap();
+        root.save_protected_new(&paths.agent_root_key()).unwrap();
+        device.save_protected_new(&paths.device_key()).unwrap();
+        let (signed, _) = crate::identity_registration::prepare_device_directory(
+            &root,
+            &device,
+            0,
+            unix_time_ms().unwrap(),
+        )
+        .unwrap();
+        fs::write(paths.signed_device_directory(), signed).unwrap();
+
+        let setup =
+            load_network_admission(&paths, &root, device.peer_id()).unwrap();
+        assert_eq!(setup.status, NetworkAdmissionStatus::Active);
+        assert!(setup.refresh_worker.is_none());
+        assert!(setup.admission.as_ref().unwrap().uses_tofu());
     }
 
     #[test]

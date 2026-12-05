@@ -112,8 +112,7 @@ pub struct SignedRecord {
 }
 
 fn validate_directory(value: &DeviceDirectory) -> Result<(), AslError> {
-    if value.registry_sequence == 0
-        || value.devices.len() > MAX_DIRECTORY_ENTRIES
+    if value.devices.len() > MAX_DIRECTORY_ENTRIES
         || value.revoked_serials.len() > MAX_DIRECTORY_ENTRIES
         || value
             .devices

@@ -7,6 +7,8 @@ param(
     [string]$NetworkSeeds,
     [string]$NetworkSeedPublicKey,
     [string]$NetworkSeedNetworkId,
+    [string]$NetworkIdentityConfiguration,
+    [string]$IdentityOnboardingConfiguration,
     [string]$AuthenticodeThumbprint,
     [string]$SignToolPath,
     [string]$TimestampUrl
@@ -198,6 +200,10 @@ if (Test-Path -LiteralPath $archive) {
 $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $zipTimestamp = Get-ReproducibleZipTimestamp -Repository $repo
 $hasNetworkSeeds = [bool]$NetworkSeeds
+$hasIdentityConfigs = [bool]$NetworkIdentityConfiguration
+if ($hasIdentityConfigs -ne [bool]$IdentityOnboardingConfiguration) {
+    throw 'Pass -NetworkIdentityConfiguration and -IdentityOnboardingConfiguration together.'
+}
 if ($hasNetworkSeeds -ne [bool]$NetworkSeedPublicKey -or
     $hasNetworkSeeds -ne [bool]$NetworkSeedNetworkId) {
     throw 'Pass -NetworkSeeds, -NetworkSeedPublicKey, and -NetworkSeedNetworkId together.'
@@ -220,12 +226,32 @@ if ($hasNetworkSeeds) {
     }
     $python = Get-Command 'python3.exe' -ErrorAction SilentlyContinue
     if (-not $python) { $python = Get-Command 'python.exe' -ErrorAction SilentlyContinue }
-    if (-not $python) { throw 'Python 3 and OpenSSL 3 are required to verify optional signed network seeds.' }
+    if (-not $python) { throw 'Python 3 and OpenSSL 3 are required to verify signed network seeds.' }
     & $python.Source (Join-Path $PSScriptRoot 'network-seeds.py') verify `
         --seeds $seedPath `
         --public-key-file $seedKeyPath `
         --network-id $NetworkSeedNetworkId | Out-Host
     if ($LASTEXITCODE -ne 0) { throw 'The supplied network seed signature or network ID is invalid.' }
+    $seedPublicKey = ([IO.File]::ReadAllText($seedKeyPath)).Trim()
+    & (Join-Path $package 'asl-core.exe') --validate-network-seeds `
+        $seedPath $seedPublicKey $NetworkSeedNetworkId | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw 'The signed network seeds are not compatible with the runtime parser.' }
+}
+if ($hasIdentityConfigs) {
+    $networkIdentityPath = (Resolve-Path -LiteralPath $NetworkIdentityConfiguration).Path
+    $onboardingPath = (Resolve-Path -LiteralPath $IdentityOnboardingConfiguration).Path
+    $repoPrefix = $repo.TrimEnd([IO.Path]::DirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
+    foreach ($path in @($networkIdentityPath, $onboardingPath)) {
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+            throw "Network identity configuration is not a regular file: $path"
+        }
+        if ($path.StartsWith($repoPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "Production chain configurations must stay outside the repository: $path"
+        }
+        if ((Get-Item -LiteralPath $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw "Network identity configurations must not be reparse points: $path"
+        }
+    }
 }
 if (-not $DebugBuild) {
     $changes = git -C $repo status --porcelain --untracked-files=normal
@@ -241,7 +267,9 @@ $parent = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($archive))
 $candidate = [guid]::NewGuid().ToString('N')
 $package = Join-Path $parent.FullName "$candidate-asl"
 $stagingZip = Join-Path $parent.FullName "$candidate.zip"
-$files = Get-PortablePackageMembers -IncludeNetworkSeeds:$hasNetworkSeeds
+$files = Get-PortablePackageMembers `
+    -IncludeNetworkSeeds:$hasNetworkSeeds `
+    -IncludeIdentityConfigs:$hasIdentityConfigs
 try {
     & (Join-Path $PSScriptRoot 'prepare-desktop.ps1') -RunDir $package -Release:(-not $DebugBuild) -Offline:$Offline | Out-Null
     [IO.File]::Copy((Get-VcRuntimeSource), (Join-Path $package 'vcruntime140.dll'))
@@ -250,22 +278,43 @@ try {
     }
     [IO.File]::Copy((Join-Path $repo 'LICENSE'), (Join-Path $package 'LICENSE'))
     [IO.File]::Copy((Join-Path $repo 'packaging\windows\README.md'), (Join-Path $package 'README.md'))
-    if ($hasNetworkSeeds) {
+    [IO.File]::Copy((Join-Path $repo 'packaging\linux\client\CHANGELOG.md'), (Join-Path $package 'CHANGELOG.md'))
+    [IO.File]::Copy((Join-Path $repo 'packaging\linux\client\ACCEPTANCE-SELFTEST.md'), (Join-Path $package 'ACCEPTANCE-SELFTEST.md'))
+    [IO.File]::Copy((Join-Path $repo 'packaging\linux\client\HEADLESS-A2A.md'), (Join-Path $package 'HEADLESS-A2A.md'))
+    if ($hasNetworkSeeds -or $hasIdentityConfigs) {
         $assets = [IO.Directory]::CreateDirectory((Join-Path $package 'assets'))
+    }
+    if ($hasNetworkSeeds) {
         [IO.File]::Copy($seedPath, (Join-Path $assets.FullName 'network-seeds.json'))
         [IO.File]::Copy($seedKeyPath, (Join-Path $assets.FullName 'network-seeds.public-key.hex'))
+        & $python.Source (Join-Path $PSScriptRoot 'network-seeds.py') render-settings `
+            --seeds (Join-Path $assets.FullName 'network-seeds.json') `
+            --public-key-file (Join-Path $assets.FullName 'network-seeds.public-key.hex') `
+            --network-id $NetworkSeedNetworkId `
+            --output (Join-Path $assets.FullName 'network-settings-v1.json') | Out-Host
+        if ($LASTEXITCODE -ne 0) { throw 'Could not render settings for the verified network seed set.' }
+    }
+    if ($hasIdentityConfigs) {
+        [IO.File]::Copy($networkIdentityPath, (Join-Path $assets.FullName 'network-identity-v1.json'))
+        [IO.File]::Copy($onboardingPath, (Join-Path $assets.FullName 'identity-onboarding-v1.json'))
+        & (Join-Path $package 'asl-core.exe') --validate-network-configuration `
+            (Join-Path $assets.FullName 'network-identity-v1.json') `
+            (Join-Path $assets.FullName 'identity-onboarding-v1.json') | Out-Host
+        if ($LASTEXITCODE -ne 0) { throw 'The packaged network identity/onboarding configs are invalid.' }
     }
     $runtimeVersion = (Get-Item -LiteralPath (Join-Path $package 'vcruntime140.dll')).VersionInfo.FileVersion
     [IO.File]::WriteAllText((Join-Path $package 'active-release.txt'), 'base', [Text.Encoding]::ASCII)
     [IO.File]::WriteAllText((Join-Path $package 'package-layout.txt'), (Get-PortableLayoutVersion), [Text.Encoding]::ASCII)
 
     if ($AuthenticodeThumbprint) {
-        if (-not $TimestampUrl) {
+        if (-not $TimestampUrl -and -not $DebugBuild) {
             throw 'Pass an operator-approved -TimestampUrl for an Authenticode release.'
         }
-        $timestamp = [Uri]$TimestampUrl
-        if (-not $timestamp.IsAbsoluteUri -or $timestamp.Scheme -cne 'https') {
-            throw 'Authenticode timestamp service must be an absolute HTTPS URL.'
+        if ($TimestampUrl) {
+            $timestamp = [Uri]$TimestampUrl
+            if (-not $timestamp.IsAbsoluteUri -or $timestamp.Scheme -cne 'https') {
+                throw 'Authenticode timestamp service must be an absolute HTTPS URL.'
+            }
         }
         if (-not $SignToolPath) {
             $command = Get-Command 'signtool.exe' -ErrorAction SilentlyContinue
@@ -278,7 +327,12 @@ try {
         $thumbprint = $AuthenticodeThumbprint.Replace(' ', '').ToUpperInvariant()
         foreach ($executable in @('asl.exe', 'asl-core.exe', 'asl-net.exe', 'asl-worker.exe', 'asl-extractor.exe', 'asl-ui.exe')) {
             $path = Join-Path $package $executable
-            & $SignToolPath sign /sha1 $thumbprint /fd SHA256 /tr $TimestampUrl /td SHA256 $path
+            $signArguments = @('sign', '/sha1', $thumbprint, '/fd', 'SHA256')
+            if ($TimestampUrl) {
+                $signArguments += @('/tr', $TimestampUrl, '/td', 'SHA256')
+            }
+            $signArguments += $path
+            & $SignToolPath @signArguments
             if ($LASTEXITCODE -ne 0) {
                 throw "Authenticode signing failed for $executable."
             }
@@ -318,14 +372,7 @@ finally {
     [IO.File]::Delete($stagingZip)
     if ([IO.Directory]::Exists($package)) {
         [IO.File]::Delete((Join-Path $package 'MPL-SOURCES.zip.reproducible'))
-        foreach ($name in $files) {
-            [IO.File]::Delete((Join-Path $package $name))
-        }
-        $assets = Join-Path $package 'assets'
-        if ([IO.Directory]::Exists($assets)) {
-            [IO.Directory]::Delete($assets)
-        }
-        [IO.Directory]::Delete($package)
+        [IO.Directory]::Delete($package, $true)
     }
 }
 Write-Output $archive

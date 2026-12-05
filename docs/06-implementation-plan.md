@@ -377,6 +377,8 @@ T16 mDNS 候选生命周期观察切片（2026-11-19）：Net 对 mDNS Discovere
 
 T16 mDNS 候选生命周期观察切片验证（2026-11-19，Windows x64，Rust 1.100.0，E 盘 Cargo 缓存）：`cargo test -p asl-net --all-targets --locked --offline` 通过 46 项、0 失败、1 项忽略；另在修复测试中的重复匹配后，`cargo test -p asl-net --test relay_client --locked --offline` 通过 4 项。`cargo test -p asl-app --lib --locked --offline supervisor::tests::discovery_candidate_is_exposed_only_as_a_local_observation` 通过 1 项，`cargo test -p asl-app --test network_ipc --locked --offline` 通过 7 项。`cargo clippy -p asl-app -p asl-net --all-targets --locked --offline -- -D warnings`、`cargo +1.100.0 fmt --all -- --check` 和 `git diff --check` 通过。Cargo 保留 `proc-macro-error2 2.0.1` 的未来 Rust 兼容性提示。没有运行 `asl-app` 全量测试或 workspace 全量测试；mDNS 生命周期由合成事件单测覆盖，未做真实 LAN/mDNS、AppContainer 组播、防火墙、公网互通或 GUI 验收。T16 未关闭。
 
+T16 默认网络与本机断开闭环实现（2026-11-29；公网入口部分由 2026-12-01 更新）：V1 网络设置缺失时默认 Hybrid、listener 配置 4001/TCP 与 4002/QUIC、群协议可用，但 `auto_connect_authorized=false`；旧 profile 未包含授权字段时同样按 false。首次摘要要求用户选择保持断开或允许自动发现/连接；未授权 Core 保持 Paused，不启动 Net。原有 Hybrid LAN-only listener 与 signed bootstrap/relay 假设已由通用 Mainline DHT 发现、LAN/公网接口监听和可选 PCP/UPnP/NAT-PMP 映射路径取代。Windows 系统授权现绑定 `asl-net.exe`/AppContainer SID；Linux 仅在 UFW 已启用时申请规则。节点页按 PeerId 断开并本机持久抑制 reconnect；Net 入站准入、direct、mDNS、relay 与 DCUtR 都拒绝被阻止 PeerId。该网络入口更新尚无本机编译和实机验收证据，不能声称公网可达。
+
 ### T15 — 引导、中继、NAT 与基础设施
 
 依赖 T14。创建 net relay、app/bin/asl-infra、Linux systemd 示例。

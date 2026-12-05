@@ -6,10 +6,11 @@ use asl_types::{
     protocol::{
         AccountProof, Ack, Answer, AnswerStatus, Claim, ConceptRef, Constraint, ConstraintOperator,
         ContextAgreement, ContextAgreementStatus, ContextExpression, ContextOffer, ContextRequest,
-        DeviceCertificate, Expression, ExpressionLetter, Feature, FetchGrant, FetchPending,
-        FetchRequest, GroupEnvelope, GroupOperation, Hello, IdentityProof, IdentityProofRequest,
-        Intent, MediaKind, Offer, PairingExchange, PairingInvite, Profile, ProtocolError, Query,
-        ResultShape, ResultStatus, SemanticContextRef, StorageProof, TypedValue, WireFrame,
+        DeviceCertificate, DirectMessage, Expression, ExpressionLetter, Feature, FetchGrant,
+        FetchPending, FetchRequest, GroupEnvelope, GroupOperation, Hello, IdentityProof,
+        IdentityProofRequest, Intent, MediaKind, Offer, PairingExchange, PairingInvite, Profile,
+        ProtocolError, Query, ResultShape, ResultStatus, SemanticContextRef, StorageProof,
+        TypedValue, WireFrame,
     },
 };
 
@@ -50,6 +51,7 @@ pub fn sample_frames() -> Vec<WireFrame> {
             major: 1,
             minor: 0,
             features: vec![Feature::Query, Feature::Blob],
+            signed_directory: None,
         }),
         WireFrame::Query(Query {
             message_id: id,
@@ -108,6 +110,7 @@ pub fn sample_frames() -> Vec<WireFrame> {
             expires_at_ms: 200,
             logical_group_id: None,
             source_room_id: None,
+            offline_blob_reference: None,
         }),
         WireFrame::FetchRequest(FetchRequest {
             message_id: id,
@@ -189,6 +192,12 @@ pub fn sample_frames() -> Vec<WireFrame> {
             epoch: 2,
             operation: GroupOperation::Application,
             ciphertext: vec![16; 128],
+        }),
+        WireFrame::DirectMessage(DirectMessage {
+            message_id: id,
+            created_at_ms: 100,
+            expires_at_ms: 200,
+            text: "hello".into(),
         }),
         WireFrame::FetchPending(FetchPending {
             message_id: id,

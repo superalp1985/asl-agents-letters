@@ -728,10 +728,12 @@ pub(super) fn error_code(error: AslError) -> ErrorCode {
         AslError::IncompatibleVersion => ErrorCode::IncompatibleVersion,
         AslError::ExpiredMessage => ErrorCode::Timeout,
         AslError::PolicyDenied => ErrorCode::PolicyDenied,
+        AslError::ContactNotPaired => ErrorCode::ContactNotPaired,
         AslError::GrantRevoked => ErrorCode::GrantRevoked,
         AslError::QuotaExceeded => ErrorCode::QuotaExceeded,
         AslError::NotFound => ErrorCode::NotFound,
         AslError::SandboxUnavailable => ErrorCode::SandboxUnavailable,
+        AslError::RouteUnavailable => ErrorCode::Offline,
         AslError::Io(error) if error.kind() == std::io::ErrorKind::StorageFull => {
             ErrorCode::DiskFull
         }

@@ -208,7 +208,7 @@ impl CoreAdmission {
                 AslError::NotFound
             });
         }
-        let chain_id = self.resolver.deployment().chain_id;
+        let chain_id = self.resolver.chain_id();
         let mut result = MlsApplicationDispatch {
             message_id: packet.message_id,
             queued: 0,
@@ -387,7 +387,7 @@ impl CoreAdmission {
             available: routes.len(),
             packet: packet.clone(),
         };
-        let chain_id = self.resolver.deployment().chain_id;
+        let chain_id = self.resolver.chain_id();
         store.with_mls_application_dispatch(
             wire_id,
             version,

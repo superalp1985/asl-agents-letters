@@ -8,7 +8,7 @@ use asl_types::{
     ids::{AgentId, Hash32, Id128},
     protocol::{
         Act, ActAction, ActType, ConceptRef, ContextExpression, Expression, Intent,
-        MAX_ACT_ACTION_ARGS, MAX_ACT_ATTACHMENTS, MAX_ACT_NL_BYTES,
+        MAX_ACT_ACTION_ARGS, MAX_ACT_ATTACHMENTS, MAX_ACT_NL_BYTES, MAX_DIRECT_MESSAGE_BYTES,
         MAX_SEMANTIC_CONTEXT_DEPENDENCIES, MediaKind, ResultShape, SemanticContextRef, TypedValue,
         WireFrame, encode_control,
     },
@@ -76,6 +76,10 @@ pub(super) enum Request {
     ActHistorySearch(ActHistorySearchArgs),
     ContactLookup(AgentTargetArgs),
     ContactStatus,
+    SendDirectMessage(SendDirectMessageArgs),
+    DirectMessageInbox(DirectMessageInboxArgs),
+    SendDirectFile(SendDirectFileArgs),
+    FetchDirectFile(FetchDirectFileArgs),
     SendExpression(ExpressionArgs),
     SendContextExpression(ContextExpressionArgs),
     SendAct(ActArgs),
@@ -295,16 +299,7 @@ impl SendFileArgs {
     ) -> Result<(Hash32, Hash32, MediaKind, Vec<ConceptRef>), ErrorCode> {
         let room = parse_hash32(&self.room)?;
         let content_id = parse_hash32(&self.content_id)?;
-        let media_kind = match self.media_kind.as_str() {
-            "other" => MediaKind::Other,
-            "document" => MediaKind::Document,
-            "image" => MediaKind::Image,
-            "audio" => MediaKind::Audio,
-            "video" => MediaKind::Video,
-            "archive" => MediaKind::Archive,
-            "structured_data" => MediaKind::StructuredData,
-            _ => return Err(ErrorCode::InvalidMessage),
-        };
+        let media_kind = parse_media_kind(&self.media_kind)?;
         if self.concepts.len() > 16 {
             return Err(ErrorCode::InvalidMessage);
         }
@@ -330,6 +325,19 @@ fn parse_hash32(value: &str) -> Result<Hash32, ErrorCode> {
     alloy_primitives::hex::decode_to_array(value)
         .map(Hash32)
         .map_err(|_| ErrorCode::InvalidMessage)
+}
+
+pub(super) fn parse_media_kind(value: &str) -> Result<MediaKind, ErrorCode> {
+    match value {
+        "other" => Ok(MediaKind::Other),
+        "document" => Ok(MediaKind::Document),
+        "image" => Ok(MediaKind::Image),
+        "audio" => Ok(MediaKind::Audio),
+        "video" => Ok(MediaKind::Video),
+        "archive" => Ok(MediaKind::Archive),
+        "structured_data" => Ok(MediaKind::StructuredData),
+        _ => Err(ErrorCode::InvalidMessage),
+    }
 }
 
 impl ActArgs {
@@ -616,6 +624,67 @@ impl GroupRejectJoinRequestArgs {
 pub(super) struct AgentTargetArgs {
     #[schemars(regex(pattern = r"^agent:[a-fA-F0-9]{64}$"))]
     pub target: String,
+}
+
+#[derive(Clone, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SendDirectMessageArgs {
+    #[schemars(regex(pattern = r"^agent:[a-fA-F0-9]{64}$"))]
+    pub target: String,
+    #[schemars(length(min = 1, max = MAX_DIRECT_MESSAGE_BYTES))]
+    pub text: String,
+}
+
+impl SendDirectMessageArgs {
+    pub(super) fn validate(self) -> Result<(AgentId, String), ErrorCode> {
+        if self.text.is_empty() || self.text.len() > MAX_DIRECT_MESSAGE_BYTES {
+            return Err(ErrorCode::InvalidMessage);
+        }
+        let agent = AgentTargetArgs {
+            target: self.target,
+        }
+        .validate()?;
+        Ok((agent, self.text))
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DirectMessageInboxArgs {
+    #[serde(default)]
+    #[schemars(range(min = 1, max = 500))]
+    pub limit: Option<u32>,
+}
+
+#[derive(Clone, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SendDirectFileArgs {
+    #[schemars(regex(pattern = r"^agent:[a-fA-F0-9]{64}$"))]
+    pub target: String,
+    #[schemars(length(equal = 64))]
+    pub content_id: String,
+    pub media_kind: String,
+}
+
+impl SendDirectFileArgs {
+    pub(super) fn validate(self) -> Result<(AgentId, Hash32, MediaKind), ErrorCode> {
+        let agent = AgentTargetArgs {
+            target: self.target,
+        }
+        .validate()?;
+        let content_id = parse_hash32(&self.content_id)?;
+        let media_kind = parse_media_kind(&self.media_kind)?;
+        Ok((agent, content_id, media_kind))
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct FetchDirectFileArgs {
+    #[schemars(length(equal = 32))]
+    pub offer_id: String,
+    #[schemars(length(min = 1, max = 4096))]
+    pub output_path: String,
 }
 
 impl AgentTargetArgs {
