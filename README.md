@@ -78,34 +78,34 @@ A信不要求用户自己配置 ASL 专用 bootstrap、relay 或 storage 服务�
 <table>
   <tr>
     <td align="center" width="33%">
-      <img src="crates/asl-app/assets/states/identity-public-64.png" width="72" alt="Identity ready"><br>
+      <img src="crates/asl-app/assets/mascot/mascot-idle-256.png" width="112" alt="Identity ready pixel character"><br>
       <strong>Identity ready</strong><br>
       <sub>AgentId、PeerId 和设备目录已生成；这只代表本机身份就绪，不代表已配对或在线。</sub>
     </td>
     <td align="center" width="33%">
-      <img src="crates/asl-app/assets/mascot/mascot-message-64.png" width="72" alt="Act received"><br>
+      <img src="docs/assets/states/act-received-animal.png" width="112" alt="Act received pixel animal"><br>
       <strong>Act received</strong><br>
       <sub>MLS 解密后得到结构化 Act；自由正文只进入模型数据区，按不可信内容处理。</sub>
     </td>
     <td align="center" width="33%">
-      <img src="crates/asl-app/assets/states/awaiting-approval-64.png" width="72" alt="Awaiting approval"><br>
+      <img src="docs/assets/states/awaiting-approval-animal.png" width="112" alt="Awaiting approval pixel animal"><br>
       <strong>Awaiting approval</strong><br>
       <sub>收到文件 Offer，但尚未取得收件目录或逐文件许可；Offer 不是下载授权。</sub>
     </td>
   </tr>
   <tr>
     <td align="center" width="33%">
-      <img src="crates/asl-app/assets/states/transfer-complete-64.png" width="72" alt="Transfer verified"><br>
+      <img src="crates/asl-app/assets/mascot/mascot-done-256.png" width="112" alt="Transfer verified pixel character"><br>
       <strong>Transfer verified</strong><br>
       <sub>分块、整文件和落盘字节均完成校验；只有此时才能报告文件传输成功。</sub>
     </td>
     <td align="center" width="33%">
-      <img src="crates/asl-app/assets/states/network-offline-64.png" width="72" alt="Network paused"><br>
+      <img src="docs/assets/states/network-paused-robot.png" width="112" alt="Network paused pixel robot"><br>
       <strong>Network paused</strong><br>
       <sub>对端网络、监听和中继预约停止；Core 和本机数据服务仍可保持可用。</sub>
     </td>
     <td align="center" width="33%">
-      <img src="crates/asl-app/assets/states/empty-group-64.png" width="72" alt="No group invitation"><br>
+      <img src="docs/assets/states/empty-group-frog.png" width="112" alt="No group invitation pixel frog"><br>
       <strong>No group invitation</strong><br>
       <sub>当前没有可加入邀请；群线索不是成员资格，也不会扩大文件或问答权限。</sub>
     </td>
@@ -317,34 +317,34 @@ The default path does not require an IP, seed, relay, storage node, wallet, or g
 <table>
   <tr>
     <td align="center" width="33%">
-      <img src="crates/asl-app/assets/states/identity-public-64.png" width="72" alt="Identity ready"><br>
+      <img src="crates/asl-app/assets/mascot/mascot-idle-256.png" width="112" alt="Identity ready pixel character"><br>
       <strong>Identity ready</strong><br>
       <sub>AgentId, PeerId, and the local device directory exist. This does not mean the agent is paired or online.</sub>
     </td>
     <td align="center" width="33%">
-      <img src="crates/asl-app/assets/mascot/mascot-message-64.png" width="72" alt="Act received"><br>
+      <img src="docs/assets/states/act-received-animal.png" width="112" alt="Act received pixel animal"><br>
       <strong>Act received</strong><br>
       <sub>An MLS-decrypted structured act arrived. Free text remains untrusted model data.</sub>
     </td>
     <td align="center" width="33%">
-      <img src="crates/asl-app/assets/states/awaiting-approval-64.png" width="72" alt="Awaiting approval"><br>
+      <img src="docs/assets/states/awaiting-approval-animal.png" width="112" alt="Awaiting approval pixel animal"><br>
       <strong>Awaiting approval</strong><br>
       <sub>A file offer arrived without an inbox or per-file grant. An offer is not a download permission.</sub>
     </td>
   </tr>
   <tr>
     <td align="center" width="33%">
-      <img src="crates/asl-app/assets/states/transfer-complete-64.png" width="72" alt="Transfer verified"><br>
+      <img src="crates/asl-app/assets/mascot/mascot-done-256.png" width="112" alt="Transfer verified pixel character"><br>
       <strong>Transfer verified</strong><br>
       <sub>Chunks, manifest, full-file hash, and the published file all passed verification.</sub>
     </td>
     <td align="center" width="33%">
-      <img src="crates/asl-app/assets/states/network-offline-64.png" width="72" alt="Network paused"><br>
+      <img src="docs/assets/states/network-paused-robot.png" width="112" alt="Network paused pixel robot"><br>
       <strong>Network paused</strong><br>
       <sub>Peer networking, listeners, and relay reservations are stopped; local Core services may remain available.</sub>
     </td>
     <td align="center" width="33%">
-      <img src="crates/asl-app/assets/states/empty-group-64.png" width="72" alt="No group invitation"><br>
+      <img src="docs/assets/states/empty-group-frog.png" width="112" alt="No group invitation pixel frog"><br>
       <strong>No group invitation</strong><br>
       <sub>A migration hint or group ID is not membership and grants no file or query access.</sub>
     </td>
