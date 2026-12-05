@@ -13,6 +13,8 @@
   <a href="#english">English</a> ·
   <a href="#与现有-a2a-项目的区别">A2A 对比</a> ·
   <a href="#how-asl-differs-from-existing-a2a-projects">A2A comparison</a> ·
+  <a href="#架构决策">架构决策</a> ·
+  <a href="#architecture-decisions">Architecture decisions</a> ·
   <a href="#快速开始">快速开始</a> ·
   <a href="#安全边界">安全边界</a> ·
   <a href="#当前验证状态">验收状态</a>
@@ -94,6 +96,34 @@ libp2p、MLS 和本地策略层。
 | [sendme](https://github.com/n0-computer/sendme) | 基于 iroh 的文件/目录发送体验、CLI 状态和错误呈现 | 文件传输交互参考，不复制其实现 |
 | [OpenMLS](https://github.com/openmls/openmls) | MLS 群组状态、Epoch、Welcome、Commit 和成员变更 | ASL 的群组加密基础，已经直接使用 |
 | [magic-wormhole](https://github.com/magic-wormhole/magic-wormhole) / [croc](https://github.com/schollz/croc) | 人类可操作的配对码、跨机器传文件、失败提示和进度体验 | 首次联系和文件传输 UX 参考，不作为 ASL 网络核心 |
+
+### 架构决策
+
+ASL 的架构不是“让 Agent 自己决定一切”的功能愿望清单。每个关键点先由人确定边界、
+信任模型、失败语义和被放弃的方案，再由代码实现和测试验证。模型可以帮助写实现，
+但不能自行发明协议字段、放宽权限、绕过沙箱或把未执行的验收写成通过。
+
+每项决策至少要回答四个问题：为什么这样选、明确不选什么、失败时怎么办、用什么证据证明。
+下面是有约束力的架构决策摘要。
+
+| 决策 | 固定约束 | 明确放弃的方案 | 代码落点与当前边界 |
+| --- | --- | --- | --- |
+| **ADR-01 一个经过验证的网络栈** | 只使用 rust-libp2p 一套栈：TCP/QUIC、Noise、Kademlia、mDNS、Relay v2、AutoNAT、DCUtR、request-response、gossipsub | 自写 NAT 穿越；同时引入 iroh、第二套 DHT 或多个互相竞争的发现协议 | `crates/asl-net/`；本机编译、协议测试和 relay 定向测试通过，真实公网 NAT 矩阵仍待双机验收 |
+| **ADR-02 稳定 Agent 身份与可变设备身份分离** | 根密钥派生 AgentId；每台设备有独立 PeerId 和设备证书；设备证书绑定 AgentId、PeerId、期限和状态 | 用 PeerId 充当账号；所有设备共享同一个传输私钥；把 DHT 候选当成身份 | `asl-types`、`asl-store`、`asl-net`；签名设备目录、TOFU 绑定和证书 PeerId 一致性检查已实现 |
+| **ADR-03 TOFU 默认，链锚定可选** | 安装后先形成本机身份和签名设备目录；默认不需要钱包、Gas、RPC、矿机或公共注册表；链锚定只在运营者明确提供真实配置时启用 | 把区块链注册设为所有用户的前置条件；发币、挖矿、收费或把“未上链”伪装成可通信身份 | `docs/17-tofu-admission.md`、`crates/asl-store/src/tofu.rs`；默认 TOFU 和可选链模式分开，真实链部署仍属外部验收 |
+| **ADR-04 权限属于本机控制面，不属于网络或模型** | 联系、群、目录、文件、模型输入和资源预算分别授权；身份认证不等于内容授权；远端文字和模型输出不能创建权限 | 以“已连接”“群成员”“高信任分”替代目录和文件授权；让 LLM 直接决定工具、路径、收件或网络权限 | `crates/asl-policy/`、`asl-app/src/supervisor/`；PolicyService、目录 grant、逐文件审批和 audience 裁剪已接线 |
+| **ADR-05 所有会话统一使用 MLS** | 私聊也描述为两人 MLS 组；群组使用 OpenMLS；MLS epoch、Welcome、Commit 和成员状态是成员资格来源 | 自写群密钥协议；私聊走明文捷径；gossip、DHT 记录或 UI 成员列表直接授予成员资格 | `crates/asl-groups/`；OpenMLS 封装、群应用明文和成员/epoch 检查已实现，跨机多设备流程仍待验收 |
+| **ADR-06 候选发现不等于连接，也不等于授权** | mDNS、DHT、短码、邀请和 relay 地址都只是候选输入；先通过地址策略、设备证书和身份准入，再处理业务帧；文件 Offer 不是下载许可 | 把“发现到 PeerId”当成联系人；自动信任陌生候选；把公网端口打开当成业务成功 | `asl-net` admission、`asl-app` 身份握手和 `asl-policy` 地址策略；未准入连接不进入普通消息处理 |
+| **ADR-07 连接顺序确定，重连不制造新身份** | 直连/自托管 relay → 上次成功 relay（最多 4 个）→ 固定推荐池（双方前 16 个）→ 全部失败由双方用户授权新节点；地址变化重建路由和打洞，不要求新邀请 | 随机挑 relay；失败后静默换节点；每次 IP/Wi-Fi/NAT 变化都让用户重新配对 | `docs/relay-discovery.md`、`crates/asl-app/src/relay_candidates.rs`；邀请携带已测试 hints，24 条 fallback 完成 reservation 定向测试，真实双机 NAT 仍待验收 |
+| **ADR-08 进程隔离和最小权限** | core broker 持有策略和根身份能力；net 只持当前设备网络密钥；worker/helper 无任意网络和用户目录；跨进程只传有界 DTO、短期授权和明确句柄 | 单进程全权限；把 API Key、根密钥或整个 home 目录交给网络进程；失败后回退普通进程继续服务 | `asl-policy/src/platform/`、`asl-app` 进程监督；Windows AppContainer/Job Object 与 Ubuntu 降权和 IPC 边界已实现，真实平台安全验收未完成 |
+| **ADR-09 确定性协议与可恢复持久状态** | 控制面使用 CBOR/CDDL、固定枚举、整数键、版本和长度上限；未知版本拒绝而不是猜测；SQLite 迁移、不可变快照、预算和传输恢复可重放 | 用任意 JSON/自由文本做控制协议；未知字段静默忽略；数据库损坏后重建为空授权 | `asl-types`、`schemas/`、`asl-store`；schema vectors、CDDL 验证、迁移和恢复测试已存在 |
+| **ADR-10 规模通过分区而不是一个大对象** | 私聊和普通群使用 MLS；大逻辑群按成员规模和传播能力划分多个 MLS 子群；group ID、epoch、消息去重和成员变更保持可追踪 | 把所有 Agent 塞进一个无限 MLS 组；把文件清单广播到 gossip；用“全网 DHT”替代明确的群路由 | `asl-groups`、`asl-app/supervisor`、`asl-transfer`；子群、跨 shard 元数据和转发代码已实现，512/2,000/10,000 跨机矩阵未验收 |
+| **ADR-11 资源必须有边界，失败必须可解释** | 消息、字节、模型调用、CPU、邮箱、队列、握手、连接和重试都有硬上限；失败要区分不可达、不可用、未授权、版本不兼容和验证失败 | 无限 Agent 循环；无限重试掩盖故障；把“进程存在”“端口监听”或“队列已提交”写成交付成功 | `docs/09-resource-abuse.md`、`docs/02-architecture-security.md`、`asl-store` 预算和 `asl-net` 限额；资源与失败语义已覆盖，真实长时间运行仍待压测 |
+| **ADR-12 可安装、可复现、没有隐藏云端前提** | Windows/Ubuntu 自带运行依赖；发布清单、哈希、签名和构建信息可核验；不把私有服务器、真实链 RPC 或系统代理写成成功条件 | 只在开发者机器可运行；用未固定的最新版依赖；把外部账户/资金/服务器缺失说成软件已完成 | `packaging/`、`scripts/`、`release_tools/`；离线依赖、manifest、验签和安装包测试通过，正式发布签名和真实设备安装仍未完成 |
+
+这组决策也说明“去中心化”不是一句口号：它具体落实为身份自持、候选发现不等于授权、
+本地策略强制、可选链锚定、确定性 relay 会合和失败可见。ASL 仍然是一个在收口中的工程，
+不是已经完成全部外部验收的产品；区别在于未完成项被明确列出，而不是用愿望式描述掩盖。
 
 ### 使用流程
 
@@ -376,6 +406,39 @@ references these projects instead of reimplementing cryptography and transport:
 | [sendme](https://github.com/n0-computer/sendme) | File/directory sending experience, CLI state, and error presentation on top of iroh | File-transfer interaction reference, not copied into the ASL core |
 | [OpenMLS](https://github.com/openmls/openmls) | MLS group state, epochs, Welcome, Commit, and membership changes | ASL's group-encryption foundation, used directly |
 | [magic-wormhole](https://github.com/magic-wormhole/magic-wormhole) / [croc](https://github.com/schollz/croc) | Human-friendly pairing codes, cross-machine transfer, failure messages, and progress UX | First-contact and file-transfer UX references, not ASL's network core |
+
+### Architecture decisions
+
+ASL's architecture is not a feature wishlist for agents to improvise around. People first
+define the trust boundaries, failure semantics, rejected alternatives, and evidence required;
+code and tests then implement those decisions. AI can help write the implementation, but it
+cannot invent protocol fields, relax permissions, bypass sandbox boundaries, or turn an
+unexecuted acceptance test into a pass.
+
+Every decision must answer four questions: why this choice, what is explicitly not chosen,
+what happens on failure, and what evidence proves the behavior. The following is the binding
+architecture decision summary.
+
+| Decision | Fixed constraint | Rejected alternative | Code location and current boundary |
+| --- | --- | --- | --- |
+| **ADR-01 One proven network stack** | Use one rust-libp2p stack: TCP/QUIC, Noise, Kademlia, mDNS, Relay v2, AutoNAT, DCUtR, request-response, and gossipsub | Hand-write NAT traversal; add iroh, a second DHT, or competing discovery protocols in the same core | `crates/asl-net/`; local compilation, protocol tests, and relay tests pass; real public NAT matrix still needs two-device acceptance |
+| **ADR-02 Stable agent identity is separate from variable device identity** | A root key derives AgentId; each device has its own PeerId and certificate; certificates bind AgentId, PeerId, expiry, and state | Use PeerId as the account; share one transport key across devices; treat a DHT candidate as an identity | `asl-types`, `asl-store`, `asl-net`; signed device directories, TOFU bindings, and certificate-to-PeerId checks are implemented |
+| **ADR-03 TOFU is the default and chain anchoring is optional** | Installation creates a local identity and signed device directory; wallet, gas, RPC, miner, and public registry are not default prerequisites; chain anchoring is enabled only with real operator configuration | Require blockchain registration for every user; issue a token, mine, charge users, or present an unanchored identity as a verified chain identity | `docs/17-tofu-admission.md`, `crates/asl-store/src/tofu.rs`; TOFU and chain paths are separated, while a real chain deployment remains external acceptance |
+| **ADR-04 Authorization belongs to the local control plane, not the network or model** | Contacts, groups, directories, files, model input, and resource budgets are granted separately; authentication does not grant content access; remote prose and model output cannot create permissions | Replace directory/file grants with “connected,” “group member,” or “high trust”; let an LLM directly choose tools, paths, inboxes, or network access | `crates/asl-policy/`, `asl-app/src/supervisor/`; PolicyService, directory grants, per-file approval, and audience filtering are wired |
+| **ADR-05 All conversations use MLS** | Direct chat is a two-person MLS room; groups use OpenMLS; MLS epochs, Welcome, Commit, and membership state define membership | Design a custom group-key protocol; use a plaintext shortcut for direct chat; let gossip, a DHT record, or a UI member list grant membership | `crates/asl-groups/`; OpenMLS wrapping, application plaintext, and member/epoch checks are implemented; cross-device acceptance remains pending |
+| **ADR-06 Discovery is not a connection and neither is authorization** | mDNS, DHT, short codes, invites, and relay addresses are only candidates; address policy, device certificates, and admission must pass before business frames; a file Offer is not a download grant | Treat a discovered PeerId as a contact; auto-trust unknown candidates; call an open port a successful business connection | `asl-net` admission, `asl-app` identity handshake, and `asl-policy` address policy; unadmitted connections cannot enter normal message handling |
+| **ADR-07 Connectivity order is deterministic and reconnect does not create a new identity** | Direct/self-hosted relay → last successful relays (up to 4) → the fixed recommended pool (same first 16 on both peers) → both users explicitly authorize a replacement; address changes rebuild routes and hole punching without another invite | Randomly select relays; silently switch nodes after failure; force a new pairing after every IP, Wi-Fi, or NAT change | `docs/relay-discovery.md`, `crates/asl-app/src/relay_candidates.rs`; invites carry tested hints and 24 fallbacks passed reservation testing, while real two-device NAT acceptance remains pending |
+| **ADR-08 Process isolation and least privilege** | The core broker owns policy and root-identity capabilities; net owns only the current device network key; workers/helpers have no arbitrary network or user-directory access; IPC carries bounded DTOs, short-lived grants, and explicit handles | Run one all-powerful process; give the network process API keys, the root key, or the whole home directory; fall back to an unsandboxed process after failure | `asl-policy/src/platform/`, `asl-app` supervision; Windows AppContainer/Job Object and Ubuntu privilege reduction and IPC boundaries exist, but full platform security acceptance is pending |
+| **ADR-09 Deterministic protocol and recoverable durable state** | Control traffic uses CBOR/CDDL, fixed enums, integer keys, versions, and size limits; unknown versions are rejected rather than guessed; SQLite migrations, immutable snapshots, budgets, and transfer recovery are replayable | Use arbitrary JSON/free text as control protocol; silently accept unknown fields; rebuild a corrupt database as an empty-authorized state | `asl-types`, `schemas/`, `asl-store`; schema vectors, CDDL checks, migrations, and recovery tests exist |
+| **ADR-10 Scale by partitioning, not by one giant object** | Direct chat and normal groups use MLS; large logical groups split into multiple MLS subgroups according to membership and propagation capacity; group ID, epoch, deduplication, and membership changes remain traceable | Put every agent in one unbounded MLS group; broadcast file manifests through gossip; replace explicit group routing with a vague global DHT | `asl-groups`, `asl-app/supervisor`, `asl-transfer`; subgroup metadata and forwarding paths exist, while 512/2,000/10,000 cross-machine matrices are not accepted |
+| **ADR-11 Resources are bounded and failures are explainable** | Messages, bytes, model calls, CPU, mailbox, queues, handshakes, connections, and retries have hard limits; failures distinguish unreachable, unavailable, unauthorized, incompatible, and invalid evidence | Infinite agent loops; retry storms that hide faults; call a live process, listening port, or queued action a completed delivery | `docs/09-resource-abuse.md`, `docs/02-architecture-security.md`, `asl-store` budgets, and `asl-net` limits; semantics exist, long-running stress acceptance is pending |
+| **ADR-12 Installable, reproducible, and no hidden cloud prerequisite** | Windows and Ubuntu ship runtime dependencies; release manifests, hashes, signatures, and build information are inspectable; private servers, real chain RPC, or a system proxy may not be silently required for “success” | Run only on the developer machine; depend on unpinned latest versions; present a missing external account, host, or fee as a finished software feature | `packaging/`, `scripts/`, `release_tools/`; offline dependencies, manifests, signature checks, and installer tests pass, while production signing and real-device installation remain pending |
+
+These decisions make “decentralized” concrete: identity is self-held, discovery is not
+authorization, local policy is enforced, chain anchoring is optional, relay rendezvous is
+deterministic, and failures stay visible. ASL is still an engineering project in closure, not a
+product that has completed every external acceptance. The difference is that unfinished work is
+listed explicitly instead of hidden behind wishful claims.
 
 ### End-to-end workflow
 
