@@ -81,6 +81,15 @@ pub(super) fn report(
             QueryScope::ContactsOnly => "contacts_only",
             QueryScope::Public => "public",
         },
+        "relay_strategy": {
+            "order": crate::relay_candidates::RELAY_SELECTION_ORDER,
+            "rule": crate::relay_candidates::RELAY_SELECTION_RULE,
+            "invite_rule": "Every invitation must carry relay hints already verified by the inviter. The invitee reserves those hints before attempting peer discovery.",
+            "reconnect_rule": "An invitation is only for first contact. After binding, reconnect the saved AgentId and PeerId through cached addresses, mDNS, DHT, and relays when network addresses change. Do not request a new invitation unless identity was reset or the contact binding was explicitly removed.",
+            "route_rebuild_rule": "An address or NAT change invalidates routes, not the contact. Rebuild router mappings, publish fresh listeners, refresh the same ordered first-16 recommended relay reservations, and rerun AutoNAT/DCUtR automatically. The stable relay order gives both Agents an overlapping rendezvous set. Hole punching is repeated when needed; no new invitation is required.",
+            "agent_action": "Do not ask the user for relay addresses or peer IDs during normal operation. If direct, remembered, and recommended relays all fail, report the exact route failure and wait for both users to authorize a replacement. Only then search for or verify a new Circuit Relay v2 endpoint and add it to the local candidate pool.",
+            "add_command_template": "asl-core --network relay add <verified-multiaddr>"
+        },
         "available_capabilities": available,
     })
 }

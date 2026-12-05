@@ -73,7 +73,7 @@
 | --- | --- | --- |
 | 公网入口与资源 provider 发布 | 通用 Mainline DHT 候选发现、Kademlia provider、自动路由器映射请求、公开监听地址发布；默认 TOFU 准入不需要链配置；签名 ASL seed、`asl-infra` Relay v2/DHT Server 和密文 blob storage 均可选 | 需要真实编译与双机公网验收；真实链身份准入是显式可选路径，仍要求已部署的公共注册表和 RPC 配置 |
 | 链上身份生命周期 | 可选链锚点：签名目录、register/update/revoke、config-driven sponsor/self-pay/fallback、最终性等待、目录安装、typed DHT 发布、`resume/status/revoke-onchain` 状态机、Foundry 部署脚本和已部署配置组合器 | 真实合约部署、资金、真实交易和跨设备链上迁移验收；默认 TOFU 不依赖这些外部项 |
-| AutoNAT / DCUtR | AutoNAT、relay reservation、direct-first、DCUtR、relay fallback、reachability/route 事件和配置化 limits 已接线 | 本轮客户端/网络代码已编译；Mainline 发现与端口映射尚未运行功能测试；真实公网 NAT 矩阵、打洞成功率和 relay 降级仍未验收 |
+| AutoNAT / DCUtR / 推荐 relay 池 | AutoNAT、direct-first、DCUtR、relay fallback、reachability/route 事件和配置化 limits 已接线；连接顺序固定为直连/自托管、本资料上次成功预约、内置稳定推荐池、全部失败后由双方用户授权替换。客户端内置 24 条从中国大陆网络实测预约成功的公网 Circuit Relay v2，默认按固定顺序保留前 16 条，使双方无需随机会合；邀请携带邀请方已验证的直连和 relay 提示 | 24 条推荐 relay 均完成 reservation 定向测试；双机 NAT 矩阵、打洞成功率和长时间 relay 降级仍需实机验收 |
 | DHT 持久化 | SQLite provider 缓存支持同一 key 多 provider；验证后的 record/provider 观测落盘；启动和网络恢复时按可配置批次回灌 Net store，过期数据跳过 | 真实跨机 DHT 重启、NAT 后持久性和长时间 provider 重放尚未验收 |
 | Act 送达确认 | 已认证群成员收到非 Ack Act 后，按消息 ID 去重并生成带期限的结构化 `Act Ack`，复用 MLS、预算和 DHT 邮箱 | 真实双机送达时间、回执丢失/重试和 GUI 状态显示尚未验收 |
 | 群伸缩与网络 | 单 MLS 编译上限 512；SQLite v53 用代码内递归查询按逻辑根聚合唯一 Agent，邀请前检查 10,000 上限；自动创建/链接最多 19 个独立子 MLS；根/子群策略传播；ASL/1.4 所有者签名绑定、持久去重、逐子群重加密、加密 outbox 和来源保留转发 | 最终本地编译/测试已通过；真实 512/2,000/10,000 跨机矩阵、公网 NAT/relay 和多跳收敛 |
@@ -173,5 +173,16 @@ an exact local TOFU binding. Chain configuration remains opt-in and unchanged.
 
 - 在 WSL Ubuntu 22.04 上用当前源码构建 `asl-client-linux-x86_64-1.0.0.tar.gz` 和 `.deb`，包含六个客户端可执行文件、eframe/egui UI、安装脚本、115 个 Ubuntu 22.04 `.deb` 运行依赖和 SBOM/许可文件。
 - tar SHA-256：`5b6189508f9b26d3f471d1c3b3f2f775aeabc6a67c8d8844fe78d9652697f861`；deb SHA-256：`6e384ebdd68d58398981a2b76ac550b93aaea4df74640523238c01323e1372f5`。
-- tar 和 deb 均使用测试 Ed25519 发布密钥自签名，`packaging/linux/verify-release.sh` 验证通过；公钥 SHA-256 为 `c4d8b3707a5e47d570a2b59d1beba461bb8508f8992e7c6067bcb05f0f692037`。这是测试签名，不是官方签名。
+- tar 和 deb 均使用测试 Ed25519 发布密钥自签名，`packaging/linux/verify-release.sh` 验证通过。这是测试签名，不是官方签名。
 - 在 WSL Ubuntu 的 ext4 临时目录执行安装、`asl setup --status --data-directory ... --json`，结果为 `ready_to_join=true`、`schema_version=53`、`network_identity=missing`；WSL 没有图形会话，未把 GUI 启动或公网双机作为通过。
+
+2026-12-06 Ubuntu 网络测试包（固定 relay 顺序与无重复邀请重连）：
+
+- 源码提交 `1596518fdfc3281fd69cbb678e2ece7b97e126cb`，工作树含本轮未提交改动，`BUILD-INFO.json` 如实记录 `source_dirty=true`。
+- tar：151,192,357 字节，SHA-256 `52a55f5c24cdcf0e31420b48089c8eef271ebe9ac9db38ebc817ce70264906f6`。
+- deb：61,674,294 字节，SHA-256 `6c9b6e46c3acc0757baac1b928212a9a10a989256376683bd9b6f3cee2a70c28`。
+- 两个产物均使用 Ed25519 测试密钥签名，并通过 `packaging/linux/verify-release.sh` 的签名、manifest、文件名、大小、SHA-256 和公钥指纹复核。公钥 SHA-256 为 `a7d2549b7b3444be1e530924e0d731dd3a5974274b8f2cd101337daf58a215f1`。
+- tar 内包含 Ubuntu 22.04 amd64 的 115 个系统依赖 `.deb`、六个 ASL 可执行文件、`AGENT-OPERATIONS.md`、`FIRST-CONTACT.md`、网络验收入口文档和验签器。
+- 本机 Windows 侧 `cargo check -p asl-app --all-targets`、严格 Clippy、`asl-net --lib` 66 项、MCP 重连策略测试和邀请 hints 测试通过；WSL Ubuntu 侧 `cargo check -p asl-app --all-targets` 通过；发布清单相关 Python 25 项通过。
+- U 盘成品目录为 `F:\ASL-Ubuntu-Test-20261206-r11`，包含可直接交给 Ubuntu Agent 的 `PROMPT-TO-UBUNTU-AGENT.md`。
+- 本轮只完成构建、签名和单机验证，没有把 Ubuntu 真机安装、Windows/Ubuntu 双向对话、文件传输或公网 NAT/relay 结果写成已通过。

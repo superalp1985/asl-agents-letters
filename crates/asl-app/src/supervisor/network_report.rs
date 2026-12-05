@@ -25,6 +25,7 @@ pub(super) struct NetworkStatus {
     relay_only: bool,
     configured_relays: usize,
     reserved_relays: HashSet<PeerId>,
+    reserved_relay_addresses: HashMap<PeerId, String>,
     listeners: HashSet<String>,
     routes: HashMap<PeerId, RouteState>,
     discovered_peers:
@@ -47,6 +48,7 @@ impl NetworkStatus {
             relay_only: settings.address_scope == NetworkAddressScopeV1::RelayOnly,
             configured_relays: settings.relay_addresses.len(),
             reserved_relays: HashSet::new(),
+            reserved_relay_addresses: HashMap::new(),
             listeners: HashSet::new(),
             routes: HashMap::new(),
             discovered_peers: HashMap::new(),
@@ -68,6 +70,7 @@ impl NetworkStatus {
     pub(super) fn set_runtime(&mut self, runtime: NetworkRuntimeState) {
         self.runtime = runtime;
         self.reserved_relays.clear();
+        self.reserved_relay_addresses.clear();
         self.listeners.clear();
         self.routes.clear();
         self.discovered_peers.clear();
@@ -83,10 +86,21 @@ impl NetworkStatus {
             NetworkEvent::Listening { kind, address } => {
                 self.listeners.insert(format!("{kind:?}:{address}"))
             }
-            NetworkEvent::RelayReserved { relay_peer_id, .. } => {
+            NetworkEvent::RelayReserved {
+                relay_peer_id,
+                address,
+            } => {
+                if let Ok(route) = asl_net::relay::parse_relay_route_bytes(address.clone())
+                {
+                    self.reserved_relay_addresses.insert(
+                        relay_peer_id.clone(),
+                        route.endpoint.address.to_string(),
+                    );
+                }
                 self.reserved_relays.insert(relay_peer_id.clone())
             }
             NetworkEvent::RelayUnavailable { relay_peer_id } => {
+                self.reserved_relay_addresses.remove(relay_peer_id);
                 self.reserved_relays.remove(relay_peer_id)
             }
             NetworkEvent::ReachabilityChanged { status } => {
@@ -203,11 +217,15 @@ impl NetworkStatus {
                 .then_with(|| left.transport.cmp(&right.transport))
                 .then_with(|| left.address.cmp(&right.address))
         });
+        let mut reserved_relay_addresses =
+            self.reserved_relay_addresses.values().cloned().collect::<Vec<_>>();
+        reserved_relay_addresses.sort();
         let _ = self.store.report_network_snapshot(NetworkReport {
             runtime: self.runtime,
             relay_only: self.relay_only,
             configured_relays: self.configured_relays,
             reserved_relays: self.reserved_relays.len(),
+            reserved_relay_addresses,
             observed_at_ms: 0,
             reachability: self.reachability,
             reachability_confidence: self.reachability_confidence,
@@ -265,13 +283,25 @@ mod tests {
         assert_eq!(view().reserved_relays, 0);
 
         let relay_peer_id = PeerId::from_bytes(relay.to_bytes()).unwrap();
+        let target = libp2p_identity::PeerId::random();
+        let route = asl_net::relay::relay_multiaddr(
+            &relay,
+            &target,
+            "127.0.0.1:41000".parse().unwrap(),
+            TransportKind::Tcp,
+        )
+        .unwrap();
         let reserved = NetworkEvent::RelayReserved {
             relay_peer_id: relay_peer_id.clone(),
-            address: vec![],
+            address: route.to_vec(),
         };
         status.observe(&reserved);
         status.observe(&reserved);
         assert_eq!(view().reserved_relays, 1);
+        assert_eq!(
+            view().reserved_relay_addresses,
+            vec![format!("/ip4/127.0.0.1/tcp/41000/p2p/{relay}")]
+        );
         open_store(&db)
             .unwrap()
             .set_force_relay_only(false)

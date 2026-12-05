@@ -1,13 +1,19 @@
-use std::{env, ffi::OsString, path::PathBuf};
+use std::{
+    env,
+    ffi::OsString,
+    path::{Path, PathBuf},
+};
 
 use asl_app::{
     contact_invite,
     identity::{AgentIdentity, DeviceIdentity},
+    network_settings::NetworkSettingsV1,
     paths::AppPaths,
 };
 use asl_policy::snapshot_files::PinnedHome;
 use asl_store::{
     contact_invites::{ContactInviteActionKind, ContactInviteActionPayload},
+    dashboard::Dashboard,
     open_store,
 };
 use asl_types::{
@@ -29,6 +35,13 @@ pub(super) fn run(args: &[OsString]) -> Result<(), AslError> {
             let minutes = parse_minutes(text(minutes)?)?;
             let identity = AgentIdentity::load_protected(&paths.agent_root_key())?;
             let device = DeviceIdentity::load_protected(&paths.device_key())?;
+            let settings = NetworkSettingsV1::load(&paths.network_settings_configuration())?;
+            let direct_addresses = contact_invite::local_direct_addresses(
+                &device.peer_id(),
+                settings.tcp_port,
+                settings.quic_port,
+            );
+            let relay_addresses = relay_hints(&database);
             let invite = contact_invite::issue(
                 &identity,
                 text(note)?,
@@ -50,11 +63,15 @@ pub(super) fn run(args: &[OsString]) -> Result<(), AslError> {
                 json!({
                     "invite_id": hex_id(invite.invite_id),
                     "short_code": contact_invite::short_code(&invite),
-                    "short_code_envelope": contact_invite::short_code_envelope(
+                    "short_code_envelope": contact_invite::short_code_envelope_with_hints(
                         invite.inviter,
                         &device.peer_id(),
-                        &invite
+                        &invite,
+                        &direct_addresses,
+                        &relay_addresses
                     ),
+                    "direct_addresses": direct_addresses,
+                    "relay_addresses": relay_addresses,
                     "expires_at_ms": invite.expires_at_ms,
                     "envelope": invite.to_envelope(now_ms)?,
                 })
@@ -64,6 +81,13 @@ pub(super) fn run(args: &[OsString]) -> Result<(), AslError> {
             let minutes = parse_minutes(text(minutes)?)?;
             let identity = AgentIdentity::load_protected(&paths.agent_root_key())?;
             let device = DeviceIdentity::load_protected(&paths.device_key())?;
+            let settings = NetworkSettingsV1::load(&paths.network_settings_configuration())?;
+            let direct_addresses = contact_invite::local_direct_addresses(
+                &device.peer_id(),
+                settings.tcp_port,
+                settings.quic_port,
+            );
+            let relay_addresses = relay_hints(&database);
             let provenance = ContactProvenance::SharedGroup {
                 group_id: parse_hash32(text(group)?)?,
                 membership_epoch: text(epoch)?.parse().map_err(|_| AslError::InvalidMessage)?,
@@ -90,11 +114,15 @@ pub(super) fn run(args: &[OsString]) -> Result<(), AslError> {
                 json!({
                     "invite_id": hex_id(invite.invite_id),
                     "short_code": contact_invite::short_code(&invite),
-                    "short_code_envelope": contact_invite::short_code_envelope(
+                    "short_code_envelope": contact_invite::short_code_envelope_with_hints(
                         invite.inviter,
                         &device.peer_id(),
-                        &invite
+                        &invite,
+                        &direct_addresses,
+                        &relay_addresses
                     ),
+                    "direct_addresses": direct_addresses,
+                    "relay_addresses": relay_addresses,
                     "expires_at_ms": invite.expires_at_ms,
                     "provenance": "shared_group",
                     "envelope": invite.to_envelope(now_ms)?,
@@ -106,6 +134,13 @@ pub(super) fn run(args: &[OsString]) -> Result<(), AslError> {
             let digits = parse_pake_digits(text(digits)?)?;
             let identity = AgentIdentity::load_protected(&paths.agent_root_key())?;
             let device = DeviceIdentity::load_protected(&paths.device_key())?;
+            let settings = NetworkSettingsV1::load(&paths.network_settings_configuration())?;
+            let direct_addresses = contact_invite::local_direct_addresses(
+                &device.peer_id(),
+                settings.tcp_port,
+                settings.quic_port,
+            );
+            let relay_addresses = relay_hints(&database);
             let invite = contact_invite::issue_pake(
                 &identity,
                 text(note)?,
@@ -129,11 +164,15 @@ pub(super) fn run(args: &[OsString]) -> Result<(), AslError> {
                     "kind": "pake",
                     "code_digits": digits,
                     "pake_code": contact_invite::pake_code(&invite),
-                    "pake_envelope": contact_invite::pake_code_envelope(
+                    "pake_envelope": contact_invite::pake_code_envelope_with_hints(
                         invite.inviter,
                         &device.peer_id(),
-                        &invite
+                        &invite,
+                        &direct_addresses,
+                        &relay_addresses
                     ),
+                    "direct_addresses": direct_addresses,
+                    "relay_addresses": relay_addresses,
                     "expires_at_ms": invite.expires_at_ms,
                 })
             );
@@ -141,6 +180,13 @@ pub(super) fn run(args: &[OsString]) -> Result<(), AslError> {
         [command] if command == "list" => {
             let now_ms = unix_time_ms()?;
             let device = DeviceIdentity::load_protected(&paths.device_key())?;
+            let settings = NetworkSettingsV1::load(&paths.network_settings_configuration())?;
+            let direct_addresses = contact_invite::local_direct_addresses(
+                &device.peer_id(),
+                settings.tcp_port,
+                settings.quic_port,
+            );
+            let relay_addresses = relay_hints(&database);
             let rows = open_store(&database)?
                 .active_contact_invites(now_ms)?
                 .into_iter()
@@ -159,18 +205,24 @@ pub(super) fn run(args: &[OsString]) -> Result<(), AslError> {
                     Ok(json!({
                         "invite_id": hex_id(row.invite_id),
                         "short_code": contact_invite::short_code(&invite),
-                        "short_code_envelope": contact_invite::short_code_envelope(
+                        "short_code_envelope": contact_invite::short_code_envelope_with_hints(
                             invite.inviter,
                             &device.peer_id(),
-                            &invite
+                            &invite,
+                            &direct_addresses,
+                            &relay_addresses
                         ),
                         "expires_at_ms": row.expires_at_ms,
                         "pake_code": contact_invite::pake_code(&invite),
-                        "pake_envelope": contact_invite::pake_code_envelope(
+                        "pake_envelope": contact_invite::pake_code_envelope_with_hints(
                             invite.inviter,
                             &device.peer_id(),
-                            &invite
+                            &invite,
+                            &direct_addresses,
+                            &relay_addresses
                         ),
+                        "direct_addresses": direct_addresses.clone(),
+                        "relay_addresses": relay_addresses.clone(),
                         "envelope": invite.to_envelope(now_ms)?,
                     }))
                 })
@@ -238,6 +290,27 @@ pub(super) fn run(args: &[OsString]) -> Result<(), AslError> {
         _ => return Err(AslError::InvalidMessage),
     }
     Ok(())
+}
+
+fn relay_hints(database: &Path) -> Vec<String> {
+    let mut addresses = Dashboard::load(database)
+        .ok()
+        .and_then(|dashboard| dashboard.network_report)
+        .map(|report| report.reserved_relay_addresses)
+        .unwrap_or_default();
+    addresses.retain(|address| asl_net::relay::relay_endpoint_config(address).is_ok());
+    addresses.sort();
+    addresses.dedup();
+    if addresses.is_empty() {
+        addresses.extend(
+            asl_app::relay_candidates::VERIFIED_FALLBACK_RELAYS
+                .iter()
+                .take(2)
+                .map(|address| (*address).to_owned()),
+        );
+    }
+    addresses.truncate(2);
+    addresses
 }
 
 fn parse_minutes(value: &str) -> Result<u64, AslError> {

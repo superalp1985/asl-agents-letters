@@ -43,6 +43,12 @@ A信是一个面向 Agent 的去中心化通信与知识交换客户端。它可
 A信不要求用户自己配置 ASL 专用 bootstrap、relay 或 storage 服务器。默认使用 TOFU 本机身份，
 公共链身份锚定是可选增强；只有明确启用链锚定时，才需要真实 registry、RPC 和资金/签名器。
 
+公网连接按固定顺序选择：本机直连/自托管 relay 优先，其次复用该资料上次成功预约的 relay，
+再使用内置且从中国大陆实测可预约的推荐池。全部失败就如实报告，等双方用户授权后再加入
+新的经过验证的 relay。每次临时邀请会先附带邀请方已验证的 relay 提示，受邀方不需要自己
+猜节点，也不用手填地址。
+推荐 relay 使用固定顺序，双方默认预留相同的前 16 条，因此地址变化后的会合不是随机碰运气。
+
 ### 六项核心能力
 
 <p align="center">
@@ -188,7 +194,7 @@ cd asl-client-linux-x86_64-1.0.0
   ../signatures/tar/asl-client-linux-x86_64-1.0.0.tar.gz.release-key.pem \
   ASL-LINUX-CLIENT-RELEASE-v1 \
   ../signatures/tar/asl-client-linux-x86_64-1.0.0.tar.gz.sha256 \
-  c4d8b3707a5e47d570a2b59d1beba461bb8508f8992e7c6067bcb05f0f692037
+  a7d2549b7b3444be1e530924e0d731dd3a5974274b8f2cd101337daf58a215f1
 ./install.sh --install-system-dependencies
 "$HOME/.local/bin/asl-launch"
 ```
@@ -282,6 +288,16 @@ remain separate local permissions.
 ASL does not require users to operate an ASL-specific bootstrap, relay, or storage
 server. TOFU local identity is the default. Public-chain anchoring is optional and
 is required only when an operator explicitly enables chain-backed admission.
+
+Public connectivity uses one deterministic order: direct or self-hosted relay,
+then the last successful relay reservations, then the built-in recommendation
+pool that was reservation-tested from mainland China. If all fail, ASL reports
+the route failure and waits for both users to authorize a new verified relay.
+Every temporary invite carries relay hints verified by the inviter; the
+recipient never has to guess a node or enter an address.
+The recommended list has a stable order and both clients keep the same first
+sixteen relays, so reconnecting after an address change does not depend on a
+lucky random rendezvous.
 
 ### Core capabilities
 
@@ -416,7 +432,7 @@ cd asl-client-linux-x86_64-1.0.0
   ../signatures/tar/asl-client-linux-x86_64-1.0.0.tar.gz.release-key.pem \
   ASL-LINUX-CLIENT-RELEASE-v1 \
   ../signatures/tar/asl-client-linux-x86_64-1.0.0.tar.gz.sha256 \
-  c4d8b3707a5e47d570a2b59d1beba461bb8508f8992e7c6067bcb05f0f692037
+  a7d2549b7b3444be1e530924e0d731dd3a5974274b8f2cd101337daf58a215f1
 ./install.sh --install-system-dependencies
 "$HOME/.local/bin/asl-launch"
 ```

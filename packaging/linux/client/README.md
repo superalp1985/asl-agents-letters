@@ -64,7 +64,7 @@ ASL 六个可执行文件始终在包内。用户不需要 Rust、Cargo、源码
 ## 自签名核验
 
 本测试包使用项目自签 Ed25519 密钥，公钥指纹为
-`c4d8b3707a5e47d570a2b59d1beba461bb8508f8992e7c6067bcb05f0f692037`。
+`a7d2549b7b3444be1e530924e0d731dd3a5974274b8f2cd101337daf58a215f1`。
 这是测试发布者密钥，不是官方签名。先通过独立渠道核对该指纹，再验证 tar 包：
 
 ```bash
@@ -74,7 +74,7 @@ ASL 六个可执行文件始终在包内。用户不需要 Rust、Cargo、源码
   ../signatures/tar/asl-client-linux-x86_64-1.0.0.tar.gz.release-key.pem \
   ASL-LINUX-CLIENT-RELEASE-v1 \
   ../signatures/tar/asl-client-linux-x86_64-1.0.0.tar.gz.sha256 \
-  c4d8b3707a5e47d570a2b59d1beba461bb8508f8992e7c6067bcb05f0f692037
+  a7d2549b7b3444be1e530924e0d731dd3a5974274b8f2cd101337daf58a215f1
 ```
 
 `.deb` 的验证命令只需将包、签名、公钥和散列文件路径改为
@@ -158,6 +158,11 @@ cd asl-client-linux-x86_64-<version>
 首次启动时一次授权自动发现和连接；联系人配对、入群、群聊和文件收发仍分别
 按客户端权限授权。缺少 `network_seeds` 不阻止公共 DHT 发现。缺少链身份配置
 不影响 TOFU 配对、聊天和文件接收；只有显式启用链锚点的节点才要求对应配置。
+
+连接顺序固定为：直连/自托管 relay → 上次成功 relay → 内置推荐池 → 失败后如实报告，
+由双方用户授权并验证新节点。地址变化会重新执行 AutoNAT/DCUtR，但不需要重新邀请。
+短码和 PAKE 邀请会自动携带邀请方已验证的 relay 提示，接收方先预约这些提示；
+用户不需要查看或填写 AgentId、PeerId、IP、端口或多地址。
 
 ## .deb 安装与升级
 

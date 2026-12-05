@@ -143,15 +143,47 @@ impl Form {
                 Ok(envelope) => envelope,
                 Err(_) => continue,
             };
+            let direct_addresses = local_device
+                .as_ref()
+                .map(|device| {
+                    asl_app::contact_invite::local_direct_addresses(device, 4001, 4002)
+                })
+                .unwrap_or_default();
+            let mut relay_addresses = data
+                .network_report
+                .as_ref()
+                .map(|report| report.reserved_relay_addresses.clone())
+                .unwrap_or_default();
+            if relay_addresses.is_empty() {
+                relay_addresses.extend(
+                    asl_app::relay_candidates::VERIFIED_FALLBACK_RELAYS
+                        .iter()
+                        .take(2)
+                        .map(|address| (*address).to_owned()),
+                );
+            }
+            relay_addresses.truncate(2);
             let short_code = local_device
                 .as_ref()
                 .map(|device| {
-                    asl_app::contact_invite::short_code_envelope(model.inviter, device, &model)
+                    asl_app::contact_invite::short_code_envelope_with_hints(
+                        model.inviter,
+                        device,
+                        &model,
+                        &direct_addresses,
+                        &relay_addresses,
+                    )
                 })
                 .unwrap_or_else(|| asl_app::contact_invite::short_code(&model));
             let pake_code = asl_app::contact_invite::pake_code(&model);
             let pake_envelope = local_device.as_ref().and_then(|device| {
-                asl_app::contact_invite::pake_code_envelope(model.inviter, device, &model)
+                asl_app::contact_invite::pake_code_envelope_with_hints(
+                    model.inviter,
+                    device,
+                    &model,
+                    &direct_addresses,
+                    &relay_addresses,
+                )
             });
             ui.separator();
             ui.horizontal_wrapped(|ui| {

@@ -15,8 +15,14 @@ After approval:
   interfaces, the client requests PCP, UPnP, or NAT-PMP mappings when available.
 - The client firewall rules allow only `asl-net.exe`/`asl-net` on TCP 4001 and
   UDP 4002. mDNS UDP 5353 remains limited to local network sources.
-- ASL-operated bootstrap, relay, and storage servers are not required. Relay
-  and offline storage are optional community capacity.
+- ASL-operated bootstrap, relay, and storage servers are not required.
+  Clients prefer direct or self-hosted connectivity, then reuse the profile's
+  last successful relay reservations, then try a stable recommended pool of
+  public Circuit Relay v2 endpoints reservation-tested from mainland China.
+  Both peers reserve the same ordered first 16 recommended relays by default.
+  If every route fails, the client reports the failure and waits for both
+  users to authorize a replacement. Offline storage remains optional
+  community capacity.
 
 mDNS does not cross routers. Public DHT discovery can find peers across routed
 networks without ASL-specific seed assets. Router mapping cannot cross CGNAT or
@@ -71,7 +77,7 @@ asl-core --network pause off
 - A firewall rule proves only that the host firewall permits matching traffic;
   it does not prove that a remote network, NAT, relay or cloud provider is
   reachable.
-- Mainline DHT discovery, router mapping, routed LAN discovery and volunteer
+- Mainline DHT discovery, router mapping, routed LAN discovery and recommended
   relay fallback still require real-device acceptance.
 - Automatic port mapping depends on router support and cannot guarantee
   reachability through CGNAT or double NAT.

@@ -418,6 +418,8 @@ for tool in install.sh uninstall.sh upgrade.sh verify.sh client-common.sh releas
 done
 install -m 0755 "$repo/packaging/linux/verify-release.sh" "$package_root/verify-release.sh"
 install -m 0644 "$repo/packaging/linux/client/README.md" "$package_root/README.md"
+install -m 0644 "$repo/packaging/linux/client/FIRST-CONTACT.md" "$package_root/FIRST-CONTACT.md"
+install -m 0644 "$repo/packaging/linux/client/AGENT-OPERATIONS.md" "$package_root/AGENT-OPERATIONS.md"
 install -m 0644 "$repo/packaging/linux/client/CHANGELOG.md" "$package_root/CHANGELOG.md"
 install -m 0644 "$repo/packaging/linux/client/ACCEPTANCE-SELFTEST.md" "$package_root/ACCEPTANCE-SELFTEST.md"
 install -m 0644 "$repo/packaging/linux/client/HEADLESS-A2A.md" "$package_root/HEADLESS-A2A.md"
@@ -612,7 +614,7 @@ if (( build_deb )); then
   install -m 0644 "$payload/config/asl.env.example" "$deb_root/etc/xdg/asl/asl.env"
   printf '/etc/xdg/asl/asl.env\n' > "$deb_root/DEBIAN/conffiles"
 
-  for document in README.md CHANGELOG.md ACCEPTANCE-SELFTEST.md HEADLESS-A2A.md AGENT-PROMPT-UBUNTU-NETWORK-ACCEPTANCE.md CHAIN-IDENTITY-DEPLOYMENT-UBUNTU.md LICENSE THIRD-PARTY.txt sbom.cdx.json MPL-SOURCES.zip \
+  for document in README.md FIRST-CONTACT.md AGENT-OPERATIONS.md CHANGELOG.md ACCEPTANCE-SELFTEST.md HEADLESS-A2A.md AGENT-PROMPT-UBUNTU-NETWORK-ACCEPTANCE.md CHAIN-IDENTITY-DEPLOYMENT-UBUNTU.md LICENSE THIRD-PARTY.txt sbom.cdx.json MPL-SOURCES.zip \
     BUILD-INFO.json APT-DEPENDENCIES.txt APT-PACKAGES.txt VERIFY-RELEASE.md install-deps.sh; do
     install -m 0644 "$package_root/$document" "$deb_root/usr/share/doc/asl/$document"
   done

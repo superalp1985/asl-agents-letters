@@ -10,6 +10,9 @@
 
 正式发布共同要求：
 
+- 客户端、MCP 启动资源和首用文档必须使用同一连接顺序：直连/自托管 relay →
+  上次成功 relay → 内置推荐池 → 失败后如实报告并由双方用户授权新节点；
+  邀请必须携带邀请方已验证的 relay 提示。
 - 在干净工作树中构建，产物文件名包含产品、平台、架构和版本。
 - 包内提供 `SHA256SUMS`、`THIRD-PARTY`、CycloneDX SBOM、适用时的 MPL 源码包和 `BUILD-INFO`。
 - Windows EXE 使用 Authenticode；Windows 更新另需严格 Ed25519 manifest、detached signature 和可独立公布的公钥。

@@ -20,6 +20,7 @@ pub(super) struct AslBehaviour {
     admission: Admission,
     discovery: DiscoveryBehaviour,
     relay: relay::client::Behaviour,
+    relay_server: relay::Behaviour,
     identify: identify::Behaviour,
     pub(super) dht: kad::Behaviour<BoundedRecordStore>,
     pub(super) control: request_response::Behaviour<ControlCodec>,
@@ -39,6 +40,7 @@ pub(super) enum BehaviourEvent {
     Admission(Infallible),
     Discovery(DiscoveryEvent),
     Relay(relay::client::Event),
+    RelayServer(relay::Event),
     Identify(Box<identify::Event>),
     Kad(kad::Event),
     Control(request_response::Event<WireFrame, WireFrame>),
@@ -72,6 +74,12 @@ impl From<DiscoveryEvent> for BehaviourEvent {
 impl From<relay::client::Event> for BehaviourEvent {
     fn from(value: relay::client::Event) -> Self {
         Self::Relay(value)
+    }
+}
+
+impl From<relay::Event> for BehaviourEvent {
+    fn from(value: relay::Event) -> Self {
+        Self::RelayServer(value)
     }
 }
 
@@ -197,6 +205,13 @@ impl AslBehaviour {
                 .with_agent_version(format!("asl/{}", env!("CARGO_PKG_VERSION")))
                 .with_interval(traversal.identify_interval())
                 .with_push_listen_addr_updates(true);
+        let relay_server_config = relay::Config {
+            max_reservations: 256,
+            max_circuits: 64,
+            max_circuit_duration: Duration::from_secs(30 * 60),
+            max_circuit_bytes: 256 * 1024 * 1024,
+            ..relay::Config::default()
+        };
 
         Self {
             admission: Admission::new(
@@ -210,6 +225,7 @@ impl AslBehaviour {
             ),
             discovery: DiscoveryBehaviour::new(local_peer_id),
             relay,
+            relay_server: relay::Behaviour::new(local_peer_id, relay_server_config),
             identify: identify::Behaviour::new(identify_config),
             dht,
             control: request_response(ControlCodec, CONTROL_PROTOCOL),

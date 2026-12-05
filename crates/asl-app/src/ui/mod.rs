@@ -96,6 +96,8 @@ struct Viewer {
     last_notice_marker: Option<NoticeMarker>,
     #[cfg(any(windows, target_os = "linux"))]
     tray: Option<(asl_policy::TrayHandle, Receiver<asl_policy::TrayCommand>)>,
+    #[cfg(any(windows, target_os = "linux"))]
+    tray_restore_frames: u8,
 }
 
 struct Snapshot {
@@ -167,6 +169,8 @@ impl Viewer {
             last_notice_marker: None,
             #[cfg(any(windows, target_os = "linux"))]
             tray,
+            #[cfg(any(windows, target_os = "linux"))]
+            tray_restore_frames: 0,
         };
         viewer.refresh(ctx);
         viewer
@@ -472,8 +476,9 @@ impl Viewer {
             match commands.try_recv() {
                 Ok(asl_policy::TrayCommand::Restore) => {
                     self.close_requested = false;
+                    self.tray_restore_frames = 2;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    ctx.request_repaint();
                 }
                 Ok(asl_policy::TrayCommand::Exit) => {
                     self.close_requested = true;
@@ -490,6 +495,15 @@ impl eframe::App for Viewer {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         #[cfg(any(windows, target_os = "linux"))]
         self.poll_tray(ctx);
+        #[cfg(any(windows, target_os = "linux"))]
+        if self.tray_restore_frames > 0 {
+            if self.tray_restore_frames == 1 {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+            self.tray_restore_frames -= 1;
+            ctx.request_repaint_after(Duration::from_millis(25));
+        }
         if ctx.input(|input| input.viewport().close_requested()) {
             #[cfg(any(windows, target_os = "linux"))]
             let tray_available = self.tray.is_some();

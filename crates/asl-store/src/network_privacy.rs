@@ -56,6 +56,8 @@ pub struct NetworkReport {
     pub relay_only: bool,
     pub configured_relays: usize,
     pub reserved_relays: usize,
+    #[serde(default)]
+    pub reserved_relay_addresses: Vec<String>,
     pub observed_at_ms: i64,
     #[serde(default)]
     pub reachability: NetworkReachability,
@@ -118,6 +120,7 @@ impl Store {
             relay_only,
             configured_relays,
             reserved_relays,
+            reserved_relay_addresses: Vec::new(),
             observed_at_ms: 0,
             reachability: NetworkReachability::Unreported,
             reachability_confidence: 0,
@@ -141,6 +144,7 @@ impl Store {
             || report.relayed_routes > 100_000
             || report.negotiating_routes > 100_000
             || report.failed_routes > 100_000
+            || report.reserved_relay_addresses.len() > 32
             || report.discovered_peers.len() > 256
         {
             return Err(AslError::InvalidMessage);

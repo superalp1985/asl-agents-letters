@@ -76,7 +76,8 @@ function Get-PortablePackageMembers {
         'asl.exe', 'asl-core.exe', 'asl-net.exe', 'asl-worker.exe', 'asl-extractor.exe', 'asl-ui.exe',
         'vcruntime140.dll',
         'Start-ASL.ps1', 'Set-ASLLogin.ps1', 'Update-ASL.ps1', 'Rollback-ASL.ps1', 'Portable-Layout.ps1',
-        'LICENSE', 'README.md', 'THIRD-PARTY.txt', 'sbom.cdx.json', 'SHA256SUMS.txt',
+        'LICENSE', 'README.md', 'FIRST-CONTACT.md', 'AGENT-OPERATIONS.md',
+        'THIRD-PARTY.txt', 'sbom.cdx.json', 'SHA256SUMS.txt',
         'MPL-SOURCES.zip', 'active-release.txt', 'package-layout.txt'
     )
     if ($IncludeNetworkSeeds) {

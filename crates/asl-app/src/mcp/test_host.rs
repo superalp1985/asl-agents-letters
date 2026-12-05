@@ -605,6 +605,35 @@ async fn bootstrap_resource_maps_core_readiness_without_paths_or_secrets() {
         assert_eq!(bootstrap["next_step"], next_step);
         assert_eq!(bootstrap["query_scope"], "contacts_only");
         assert_eq!(
+            bootstrap["relay_strategy"]["order"],
+            json!([
+                "direct_or_self_hosted",
+                "previous_successful",
+                "recommended",
+                "user_supplied_after_failure"
+            ])
+        );
+        assert!(
+            bootstrap["relay_strategy"]["invite_rule"]
+                .as_str()
+                .is_some_and(|value| value.contains("relay hints"))
+        );
+        assert!(
+            bootstrap["relay_strategy"]["reconnect_rule"]
+                .as_str()
+                .is_some_and(|value| value.contains("only for first contact"))
+        );
+        assert!(
+            bootstrap["relay_strategy"]["route_rebuild_rule"]
+                .as_str()
+                .is_some_and(|value| value.contains("AutoNAT/DCUtR"))
+        );
+        assert!(
+            bootstrap["relay_strategy"]["agent_action"]
+                .as_str()
+                .is_some_and(|value| value.contains("wait for both users"))
+        );
+        assert_eq!(
             bootstrap["available_capabilities"],
             json!([
                 "query",

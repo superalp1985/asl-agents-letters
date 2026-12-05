@@ -480,6 +480,11 @@ pub fn parse_relay_route(address: &Multiaddr) -> io::Result<RelayRoute> {
     })
 }
 
+pub fn parse_relay_route_bytes(bytes: Vec<u8>) -> io::Result<RelayRoute> {
+    let address = Multiaddr::try_from(bytes).map_err(|_| io::ErrorKind::InvalidInput)?;
+    parse_relay_route(&address)
+}
+
 pub fn relay_route_address(endpoint: &Multiaddr, target_peer_id: &PeerId) -> io::Result<Multiaddr> {
     let endpoint = parse_relay_endpoint(endpoint)?;
     Ok(endpoint

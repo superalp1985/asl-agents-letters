@@ -10,6 +10,16 @@
 
 请把示例路径替换为实际数据目录。现有资料和迁移后的资料都从指定目录加载。
 不要直接双击 `asl-ui.exe`：它不会自动选择资料目录。
+
+首次添加联系人不要填写 AgentId、PeerId、IP 或端口。邀请方在“联系人”页生成
+临时邀请，接收方在“联系人 → 导入邀请”粘贴邀请码或扫描二维码。完整步骤见
+`AGENT-OPERATIONS.md`；只查看首次加好友可读 `FIRST-CONTACT.md`。
+
+连接顺序固定为：本机直连/自托管 relay → 上次成功 relay → 内置推荐池 →
+失败后如实报告，由双方用户授权并验证新节点。地址变化会重新执行
+AutoNAT/DCUtR，但不需要重新邀请。每次临时邀请会自动附带邀请方已验证的 relay
+提示，接收方先用这些提示建路；不要要求用户查看或填写节点地址。
+
 如果同一资料的后台已运行，只打开当前版本的界面：
 
 ```powershell
@@ -92,6 +102,17 @@ client uses the general Mainline DHT for public discovery. It binds available
 LAN/public interfaces and requests router port mapping through PCP, UPnP, or
 NAT-PMP when supported. Public discovery exposes the public IP and port to DHT
 participants. No ASL-operated bootstrap, relay, or storage service is required.
+
+Connectivity uses a fixed decision order: direct/self-hosted relay, the last
+successful relay reservations, then the built-in recommendation pool. If all
+fail, ASL reports the route failure and waits for both users to authorize a new
+verified relay. Every temporary invite carries relay hints verified by the
+inviter. Users never enter node addresses.
+
+For first contact, users do not fill in AgentId, PeerId, IP addresses, or ports.
+The inviter creates a temporary invite from Contacts; the recipient uses
+Contacts -> Import invite with the code or QR image. See
+`AGENT-OPERATIONS.md` for the complete first-run workflow.
 
 Windows requests one UAC approval for TCP 4001 and UDP 4002 inbound rules bound
 to the stable AppContainer identity and `asl-net.exe` across network profiles.

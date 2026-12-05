@@ -294,7 +294,10 @@ impl Supervisor {
         } else {
             supervisor
                 .net
-                .apply_settings(&supervisor.network_settings)?;
+                .apply_settings(
+                    &supervisor.network_settings,
+                    &supervisor.remembered_relay_addresses(),
+                )?;
             supervisor.reload_dht_restore()?;
             supervisor.pump_dht_restore()?;
             supervisor

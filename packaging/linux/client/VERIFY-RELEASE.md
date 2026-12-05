@@ -46,7 +46,7 @@ above the package directory), or after installing the deb:
   ../signatures/tar/asl-client-linux-x86_64-1.0.0.tar.gz.release-key.pem \
   ASL-LINUX-CLIENT-RELEASE-v1 \
   ../signatures/tar/asl-client-linux-x86_64-1.0.0.tar.gz.sha256 \
-  c4d8b3707a5e47d570a2b59d1beba461bb8508f8992e7c6067bcb05f0f692037
+  a7d2549b7b3444be1e530924e0d731dd3a5974274b8f2cd101337daf58a215f1
 
 # installed deb
 asl-verify-release \
@@ -55,7 +55,7 @@ asl-verify-release \
   signatures/deb/asl-client_1.0.0_amd64.deb.release-key.pem \
   ASL-LINUX-CLIENT-RELEASE-v1 \
   signatures/deb/asl-client_1.0.0_amd64.deb.sha256 \
-  c4d8b3707a5e47d570a2b59d1beba461bb8508f8992e7c6067bcb05f0f692037
+  a7d2549b7b3444be1e530924e0d731dd3a5974274b8f2cd101337daf58a215f1
 ```
 
 The verifier checks:

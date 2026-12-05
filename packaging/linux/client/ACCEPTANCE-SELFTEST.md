@@ -39,22 +39,29 @@ Both `--network configure listen ...` and the shorter
 Start two Core processes from two terminals, or use the installed systemd
 services with distinct profiles.
 
-On A:
+On A, create a one-time PAKE invite:
 
 ```bash
-asl pair invite --data-directory "$HOME/asl-selftest-a" --json
+asl-core --data-directory "$HOME/asl-selftest-a" \
+  --contact-invites create-pake 5 12 "local A2A self-test"
 ```
 
-Use the returned `binding_code` on B:
+On B, import the returned `pake_envelope`, process the prompt, then approve it
+locally:
 
 ```bash
-asl pair accept --data-directory "$HOME/asl-selftest-b" --code 1234567890123456 --wait --json
-asl pair status --data-directory "$HOME/asl-selftest-b" --json
+asl-core --data-directory "$HOME/asl-selftest-b" \
+  --contact-invites import '<pake_envelope>'
+asl-core --data-directory "$HOME/asl-selftest-b" \
+  --contact-invites prompts
+asl-core --data-directory "$HOME/asl-selftest-b" \
+  --contact-invites approve <prompt-id>
+asl status --data-directory "$HOME/asl-selftest-b" --json
 ```
 
 Expected:
 
-- both sides eventually show one paired contact and one bound contact;
+- A and B eventually show one bound contact;
 - no UI was opened;
 - restarting both Cores preserves pairing.
 

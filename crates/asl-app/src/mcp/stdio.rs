@@ -114,7 +114,7 @@ const TOOL_SPECS: &[ToolSpec] = &[
     ToolSpec {
         name: STATUS,
         grant: "local profile read",
-        description: "Read local profile, build, schema, identity, network runtime, peer and pairing status. This works even when Core is stopped.",
+        description: "Read local profile, build, schema, identity, network runtime, peer and pairing status. The bootstrap resource states the fixed relay order: direct/self-hosted, previous successful reservations, the stable recommended pool, then user-authorized replacement after failure. This works even when Core is stopped.",
         mode: ToolMode::Both,
         capability: None,
         schema: schema::<EmptyArgs>,

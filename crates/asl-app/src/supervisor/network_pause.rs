@@ -1,5 +1,7 @@
+use std::collections::HashSet;
+
 use asl_net::transport::TransportKind;
-use asl_store::network_privacy::NetworkRuntimeState;
+use asl_store::{dashboard::Dashboard, network_privacy::NetworkRuntimeState};
 use asl_types::error::AslError;
 
 use super::{
@@ -10,6 +12,14 @@ use super::{
 use crate::paths::AppPaths;
 
 impl Supervisor {
+    pub(super) fn remembered_relay_addresses(&self) -> Vec<String> {
+        Dashboard::load(&self.state_database)
+            .ok()
+            .and_then(|dashboard| dashboard.network_report)
+            .map(|report| report.reserved_relay_addresses)
+            .unwrap_or_default()
+    }
+
     pub(super) fn request_offline_blob(
         &mut self,
         endpoint: &asl_net::relay::RelayEndpoint,
@@ -195,7 +205,10 @@ impl Supervisor {
             self.network_settings.loopback_groups,
             self.network_settings.traversal.transport_config()?,
         )?;
-        net.apply_settings(&self.network_settings)?;
+        net.apply_settings(
+            &self.network_settings,
+            &self.remembered_relay_addresses(),
+        )?;
         Ok(net)
     }
 
@@ -238,7 +251,11 @@ impl NetRuntime {
         Ok(())
     }
 
-    pub(super) fn apply_settings(&mut self, settings: &NetworkSettingsV1) -> Result<(), AslError> {
+    pub(super) fn apply_settings(
+        &mut self,
+        settings: &NetworkSettingsV1,
+        remembered_relays: &[String],
+    ) -> Result<(), AslError> {
         settings.validate()?;
         self.send_startup_operation(|operation_id| NetworkCommand::SetAddressPolicy {
             operation_id,
@@ -259,7 +276,30 @@ impl NetRuntime {
             })?;
         }
 
+        let mut relay_addresses = HashSet::new();
+        for address in remembered_relays
+            .iter()
+            .take(crate::relay_candidates::MAX_REMEMBERED_RELAYS)
+        {
+            if relay_addresses.len() >= usize::from(settings.traversal.max_relay_endpoints) {
+                break;
+            }
+            if !relay_addresses.insert(address.clone()) {
+                continue;
+            }
+            let endpoint = asl_net::relay::relay_endpoint_config(address)?;
+            self.send_startup_operation(|operation_id| NetworkCommand::ReserveRelay {
+                operation_id,
+                address: endpoint,
+            })?;
+        }
         for address in &settings.relay_addresses {
+            if relay_addresses.len() >= usize::from(settings.traversal.max_relay_endpoints) {
+                break;
+            }
+            if !relay_addresses.insert(address.clone()) {
+                continue;
+            }
             let address = asl_net::relay::relay_endpoint_config(address)?;
             self.send_startup_operation(|operation_id| NetworkCommand::ReserveRelay {
                 operation_id,
@@ -268,6 +308,12 @@ impl NetRuntime {
         }
 
         for address in &settings.storage_addresses {
+            if relay_addresses.len() >= usize::from(settings.traversal.max_relay_endpoints) {
+                break;
+            }
+            if !relay_addresses.insert(address.clone()) {
+                continue;
+            }
             let address = asl_net::relay::relay_endpoint_config(address)?;
             self.send_startup_operation(|operation_id| NetworkCommand::ReserveRelay {
                 operation_id,
@@ -275,13 +321,36 @@ impl NetRuntime {
             })?;
         }
 
+        if matches!(
+            settings.address_scope,
+            crate::network_settings::NetworkAddressScopeV1::Hybrid
+                | crate::network_settings::NetworkAddressScopeV1::InternetOnly
+                | crate::network_settings::NetworkAddressScopeV1::RelayOnly
+        ) {
+            for address in crate::relay_candidates::active_recommended_relays() {
+                if relay_addresses.len()
+                    >= usize::from(settings.traversal.max_relay_endpoints)
+                {
+                    break;
+                }
+                let address = address.to_owned();
+                if !relay_addresses.insert(address.clone()) {
+                    continue;
+                }
+                let endpoint = asl_net::relay::relay_endpoint_config(&address)?;
+                self.send_startup_operation(|operation_id| NetworkCommand::ReserveRelay {
+                    operation_id,
+                    address: endpoint,
+                })?;
+            }
+        }
+
         if settings.listen_on_interfaces {
             for (kind, port) in [
                 (TransportKind::Tcp, settings.tcp_port),
                 (TransportKind::Quic, settings.quic_port),
             ] {
-                if settings.address_scope
-                    == crate::network_settings::NetworkAddressScopeV1::LanOnly
+                if settings.address_scope == crate::network_settings::NetworkAddressScopeV1::LanOnly
                 {
                     self.send_startup_operation(|operation_id| NetworkCommand::ListenLan {
                         operation_id,

@@ -9,9 +9,16 @@ uses mDNS. When the router supports PCP, UPnP, or NAT-PMP, ASL requests a
 transport port mapping automatically. Mainline DHT discovery exposes the
 machine's public IP address and transport port to DHT participants.
 
+Connectivity follows one fixed order: direct/self-hosted relay, the last
+successful relay reservations, then the built-in recommended pool. If all fail,
+report the route failure and wait for both users to authorize a new verified
+relay. Every temporary invite carries relay hints already verified by the
+inviter; the recipient reserves those hints before reconnecting.
+
 ## Install
 
-1. Read this prompt and the adjacent `README.md`.
+1. Read this prompt plus `README.md`, `FIRST-CONTACT.md`, and
+   `AGENT-OPERATIONS.md`.
 2. Confirm Ubuntu 22.04+ and x86_64.
 3. Verify the transport SHA-256, extract without running package code, then
    use the verifier shipped inside the archive to check the signed release
@@ -27,7 +34,7 @@ machine's public IP address and transport port to DHT participants.
      ../signatures/tar/asl-client-linux-x86_64-1.0.0.tar.gz.release-key.pem \
      ASL-LINUX-CLIENT-RELEASE-v1 \
      ../signatures/tar/asl-client-linux-x86_64-1.0.0.tar.gz.sha256 \
-     c4d8b3707a5e47d570a2b59d1beba461bb8508f8992e7c6067bcb05f0f692037
+     a7d2549b7b3444be1e530924e0d731dd3a5974274b8f2cd101337daf58a215f1
    ```
 
    The signature key is a locally generated test key, not an official
@@ -51,8 +58,10 @@ Use the other real ASL machine as the peer. Do not start or configure any
 ASL-specific bootstrap, relay, storage, fixed IP, or port-forwarding service.
 
 1. Confirm both applications are authorized for automatic network connection.
-2. Pair using the normal full AgentId, signed invitation, QR, or one-time code
-   flow. Approve the contact on the receiving device.
+2. Pair using a temporary invite from Contacts. Share the complete code or QR
+   image and approve the contact on the receiving device. Do not ask the user
+   to type AgentId, PeerId, IP addresses, ports, or relay multiaddrs. The invite
+   already carries tested relay hints.
 3. Exchange one message in each direction and record the visible result and
    the actual connection route.
 4. Send a real document or other file, approve transfer at each side when
@@ -70,8 +79,9 @@ signer or sponsor. Use configuration only if it is genuine and validated for
 this application.
 
 Router port mapping may be unavailable behind CGNAT or double NAT. In that
-case, record the observed mapping and route state; do not add an ASL server to
-make the report appear successful.
+case, record the observed mapping and relay route state. The recommended pool
+may still establish a relayed route; do not add an ASL-operated server to make
+the report appear successful.
 
 ## Report
 

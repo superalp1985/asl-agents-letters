@@ -31,6 +31,7 @@ pub mod paths;
 pub mod profile;
 pub mod profile_setup;
 pub mod providers;
+pub mod relay_candidates;
 pub mod sandbox_profile;
 pub mod semantic_context;
 pub mod supervisor;

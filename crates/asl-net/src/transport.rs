@@ -215,7 +215,7 @@ impl Default for TraversalConfig {
             autonat_request_timeout_ms: 30_000,
             relay_retry_base_ms: 1_000,
             relay_retry_max_ms: 60_000,
-            max_relay_endpoints: 8,
+            max_relay_endpoints: 24,
             max_relay_routes_per_dial: 3,
             max_pending_routes: 8,
             max_relay_reservation_retries: 32,
@@ -563,6 +563,7 @@ pub struct LocalTransport {
     routes: HashMap<libp2p::PeerId, RouteAttempt>,
     connection_routes: HashMap<ConnectionId, EstablishedRoute>,
     relay_endpoints: HashMap<libp2p::PeerId, RelayEndpoint>,
+    relay_order: Vec<libp2p::PeerId>,
     relay_listeners: HashMap<ListenerId, libp2p::PeerId>,
     relay_retries: HashMap<libp2p::PeerId, RelayRetry>,
     reserved_relays: HashSet<libp2p::PeerId>,
@@ -580,6 +581,7 @@ pub struct LocalTransport {
     mainline_listen_ports: HashMap<TransportKind, u16>,
     mainline_public_listen_ports: HashMap<TransportKind, u16>,
     mainline_public_listeners: HashMap<ListenerId, (TransportKind, u16)>,
+    public_listener_addresses: HashMap<ListenerId, Multiaddr>,
     mainline_mapped_addresses: HashMap<TransportKind, Multiaddr>,
     port_mappings: HashMap<TransportKind, PortMapping>,
     mainline_dials: HashMap<ConnectionId, (TransportKind, SocketAddr)>,
@@ -725,6 +727,7 @@ impl LocalTransport {
             routes: HashMap::new(),
             connection_routes: HashMap::new(),
             relay_endpoints: HashMap::new(),
+            relay_order: Vec::new(),
             relay_listeners: HashMap::new(),
             relay_retries: HashMap::new(),
             reserved_relays: HashSet::new(),
@@ -742,6 +745,7 @@ impl LocalTransport {
             mainline_listen_ports: HashMap::new(),
             mainline_public_listen_ports: HashMap::new(),
             mainline_public_listeners: HashMap::new(),
+            public_listener_addresses: HashMap::new(),
             mainline_mapped_addresses: HashMap::new(),
             port_mappings: HashMap::new(),
             mainline_dials: HashMap::new(),
@@ -1261,6 +1265,9 @@ impl LocalTransport {
         }
         self.listeners.insert(listener);
         self.relay_listeners.insert(listener, endpoint.peer_id);
+        if !self.relay_endpoints.contains_key(&endpoint.peer_id) {
+            self.relay_order.push(endpoint.peer_id);
+        }
         self.relay_endpoints
             .insert(endpoint.peer_id, endpoint.clone());
         self.relay_retries
@@ -1566,9 +1573,7 @@ impl LocalTransport {
                 .is_some_and(|deadline| deadline <= now)
             {
                 self.mainline_global_query_at = Some(now + MAINLINE_GLOBAL_QUERY_INTERVAL);
-                if !self.mainline_listen_ports.is_empty() {
-                    self.query_mainline_peers(mainline_global_peer_key());
-                }
+                self.query_mainline_peers(mainline_global_peer_key());
             }
             if let Some(candidate) = self.pending_discovery_observations.pop_front() {
                 return Ok(TransportEvent::DiscoveryCandidate(candidate));
@@ -1618,6 +1623,11 @@ impl LocalTransport {
                     }
                     let (kind, addr) =
                         bound_endpoint(&address).ok_or(io::ErrorKind::InvalidData)?;
+                    if classify_ip(addr.ip()) == AddressClass::Public {
+                        self.swarm.add_external_address(address.clone());
+                        self.public_listener_addresses
+                            .insert(listener_id, address.clone());
+                    }
                     if is_public_ipv4(addr.ip()) {
                         self.mainline_public_listeners
                             .insert(listener_id, (kind, addr.port()));
@@ -1802,8 +1812,15 @@ impl LocalTransport {
                     libp2p::relay::client::Event::ReservationReqAccepted { .. },
                 )) => {}
                 SwarmEvent::Behaviour(BehaviourEvent::Relay(_)) => {}
+                SwarmEvent::Behaviour(BehaviourEvent::RelayServer(
+                    libp2p::relay::Event::StatusChanged { .. },
+                )) => {}
+                SwarmEvent::Behaviour(BehaviourEvent::RelayServer(_)) => {}
                 SwarmEvent::Behaviour(BehaviourEvent::Admission(never)) => match never {},
                 SwarmEvent::ExpiredListenAddr { listener_id, .. } => {
+                    if let Some(address) = self.public_listener_addresses.remove(&listener_id) {
+                        self.swarm.remove_external_address(&address);
+                    }
                     if let Some((kind, _)) = self.mainline_public_listeners.remove(&listener_id) {
                         self.refresh_mainline_listen_port(kind);
                     }
@@ -1813,6 +1830,9 @@ impl LocalTransport {
                 }
                 SwarmEvent::ListenerClosed { listener_id, .. } => {
                     let was_known = self.listeners.remove(&listener_id);
+                    if let Some(address) = self.public_listener_addresses.remove(&listener_id) {
+                        self.swarm.remove_external_address(&address);
+                    }
                     if let Some((kind, _)) = self.mainline_public_listeners.remove(&listener_id) {
                         self.refresh_mainline_listen_port(kind);
                     }
@@ -1826,6 +1846,9 @@ impl LocalTransport {
                 }
                 SwarmEvent::ListenerError { listener_id, .. } => {
                     let was_known = self.listeners.remove(&listener_id);
+                    if let Some(address) = self.public_listener_addresses.remove(&listener_id) {
+                        self.swarm.remove_external_address(&address);
+                    }
                     if let Some((kind, _)) = self.mainline_public_listeners.remove(&listener_id) {
                         self.refresh_mainline_listen_port(kind);
                     }
@@ -2416,19 +2439,15 @@ impl LocalTransport {
     }
 
     fn relay_route_addresses(&self, target: &libp2p::PeerId) -> io::Result<Vec<Multiaddr>> {
-        let mut relays = self
-            .relay_endpoints
+        self.relay_order
             .iter()
-            .filter(|(relay_peer_id, _)| {
-                self.reserved_relays.contains(relay_peer_id)
-                    && !self.relay_retries.contains_key(relay_peer_id)
+            .filter(|relay_peer_id| {
+                self.reserved_relays.contains(*relay_peer_id)
+                    && !self.relay_retries.contains_key(*relay_peer_id)
             })
-            .collect::<Vec<_>>();
-        relays.sort_by_key(|(peer, _)| peer.to_bytes());
-        relays
-            .into_iter()
+            .filter_map(|relay_peer_id| self.relay_endpoints.get(relay_peer_id))
             .take(usize::from(self.traversal.max_relay_routes_per_dial))
-            .map(|(_, relay)| relay_route_address(&relay.address, target))
+            .map(|relay| relay_route_address(&relay.address, target))
             .collect()
     }
 
@@ -2502,6 +2521,7 @@ impl LocalTransport {
         }
 
         let was_active = self.reserved_relays.remove(&relay_peer_id) || !listeners.is_empty();
+        self.relay_order.retain(|peer| *peer != relay_peer_id);
         if was_active {
             self.schedule_relay_retry(relay_peer_id);
         }
@@ -3535,6 +3555,7 @@ mod tests {
         transport
             .relay_endpoints
             .insert(available_peer, available_endpoint.clone());
+        transport.relay_order = vec![failed_peer, available_peer];
         transport.reserved_relays.insert(available_peer);
         transport.relay_retries.insert(
             failed_peer,

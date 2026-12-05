@@ -278,6 +278,8 @@ try {
     }
     [IO.File]::Copy((Join-Path $repo 'LICENSE'), (Join-Path $package 'LICENSE'))
     [IO.File]::Copy((Join-Path $repo 'packaging\windows\README.md'), (Join-Path $package 'README.md'))
+    [IO.File]::Copy((Join-Path $repo 'packaging\windows\FIRST-CONTACT.md'), (Join-Path $package 'FIRST-CONTACT.md'))
+    [IO.File]::Copy((Join-Path $repo 'packaging\windows\AGENT-OPERATIONS.md'), (Join-Path $package 'AGENT-OPERATIONS.md'))
     [IO.File]::Copy((Join-Path $repo 'packaging\linux\client\CHANGELOG.md'), (Join-Path $package 'CHANGELOG.md'))
     [IO.File]::Copy((Join-Path $repo 'packaging\linux\client\ACCEPTANCE-SELFTEST.md'), (Join-Path $package 'ACCEPTANCE-SELFTEST.md'))
     [IO.File]::Copy((Join-Path $repo 'packaging\linux\client\HEADLESS-A2A.md'), (Join-Path $package 'HEADLESS-A2A.md'))

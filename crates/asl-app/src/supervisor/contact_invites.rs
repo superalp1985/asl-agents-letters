@@ -58,6 +58,9 @@ enum ImportSource {
         token: Id128,
         expected_inviter: asl_types::ids::AgentId,
         expected_peer: PeerId,
+        expires_at_ms: u64,
+        direct_addresses: Vec<String>,
+        relay_addresses: Vec<String>,
     },
     PakeCode {
         token: Id128,
@@ -66,6 +69,8 @@ enum ImportSource {
         invite_id: Id128,
         code_digits: u8,
         expires_at_ms: u64,
+        direct_addresses: Vec<String>,
+        relay_addresses: Vec<String>,
     },
     BindingCode {
         token: Id128,
@@ -280,10 +285,7 @@ impl Supervisor {
         let store = open_store(&self.state_database)?;
         if now_ms >= lookup.expires_at_ms {
             self.contact_invites.lookups.remove(&lookup_id);
-            store.finish_contact_invite_action(
-                lookup.action_id,
-                Err("expired"),
-            )?;
+            store.finish_contact_invite_action(lookup.action_id, Err("expired"))?;
             return Ok(());
         }
         if status != DhtLookupStatus::Completed {
@@ -622,14 +624,14 @@ impl Supervisor {
                 let source = if let Some(attempt) = attempt {
                     attempt.source
                 } else {
-                    let lookup_id = self
-                        .contact_invites
-                        .lookups
-                        .iter()
-                        .find_map(|(lookup_id, lookup)| {
-                            import_source_matches(&lookup.source, *agent_id, peer_id)
-                                .then_some(*lookup_id)
-                        });
+                    let lookup_id =
+                        self.contact_invites
+                            .lookups
+                            .iter()
+                            .find_map(|(lookup_id, lookup)| {
+                                import_source_matches(&lookup.source, *agent_id, peer_id)
+                                    .then_some(*lookup_id)
+                            });
                     let Some(lookup_id) = lookup_id else {
                         return Ok(None);
                     };
@@ -638,10 +640,8 @@ impl Supervisor {
                         .lookups
                         .remove(&lookup_id)
                         .ok_or(AslError::InvalidPolicyState)?;
-                    open_store(&self.state_database)?.finish_contact_invite_action(
-                        lookup.action_id,
-                        Ok("identity_found"),
-                    )?;
+                    open_store(&self.state_database)?
+                        .finish_contact_invite_action(lookup.action_id, Ok("identity_found"))?;
                     lookup.source
                 };
                 let source = {
@@ -657,10 +657,8 @@ impl Supervisor {
                     if let Some(lookup_id) = matching_lookups.first()
                         && let Some(lookup) = self.contact_invites.lookups.remove(lookup_id)
                     {
-                        open_store(&self.state_database)?.finish_contact_invite_action(
-                            lookup.action_id,
-                            Ok("identity_found"),
-                        )?;
+                        open_store(&self.state_database)?
+                            .finish_contact_invite_action(lookup.action_id, Ok("identity_found"))?;
                     }
                     source
                 };
@@ -674,6 +672,7 @@ impl Supervisor {
                     invite_id,
                     code_digits,
                     expires_at_ms,
+                    ..
                 } = &source
                 {
                     if *agent_id != *expected_inviter
@@ -766,6 +765,7 @@ impl Supervisor {
                         token,
                         expected_inviter,
                         expected_peer,
+                        ..
                     } => {
                         if *agent_id != expected_inviter || *peer_id != expected_peer {
                             return Ok(Some(NetworkCommand::CloseConnection {
@@ -1139,7 +1139,9 @@ impl Supervisor {
         let envelope = envelope
             .and_then(|value| std::str::from_utf8(value).ok())
             .ok_or("invalid_envelope")?;
-        let source = if let Ok((code, token)) = contact_invite::parse_binding_code_envelope(envelope) {
+        let source = if let Ok((code, token)) =
+            contact_invite::parse_binding_code_envelope(envelope)
+        {
             ImportSource::BindingCode { token, code }
         } else if let Ok(pake) = contact_invite::parse_pake_code_envelope(envelope) {
             if pake.inviter == self.agent_identity.agent_id() {
@@ -1155,6 +1157,8 @@ impl Supervisor {
                 invite_id: pake.invite_id,
                 code_digits: pake.code_digits,
                 expires_at_ms: pake.expires_at_ms,
+                direct_addresses: pake.direct_addresses,
+                relay_addresses: pake.relay_addresses,
             }
         } else if let Ok(invite) = ContactInviteV1::from_envelope(envelope, now_ms) {
             if invite.inviter == self.agent_identity.agent_id() {
@@ -1169,13 +1173,15 @@ impl Supervisor {
             contact_invite::verify(&invite, now_ms, controller).map_err(|_| "invalid_signature")?;
             ImportSource::Discovery(invite)
         } else {
-            let (expected_inviter, expected_peer, token) =
-                contact_invite::parse_short_code_envelope(envelope)
-                    .map_err(|_| "invalid_envelope")?;
+            let parsed = contact_invite::parse_short_code_envelope_with_hints(envelope)
+                .map_err(|_| "invalid_envelope")?;
             ImportSource::ShortCode {
-                token,
-                expected_inviter,
-                expected_peer,
+                token: parsed.token,
+                expected_inviter: parsed.inviter,
+                expected_peer: parsed.device,
+                expires_at_ms: now_ms.saturating_add(LOOKUP_LIFETIME_MS),
+                direct_addresses: parsed.direct_addresses,
+                relay_addresses: parsed.relay_addresses,
             }
         };
         let token = match &source {
@@ -1184,8 +1190,70 @@ impl Supervisor {
             ImportSource::PakeCode { token, .. } => *token,
             ImportSource::BindingCode { token, .. } => *token,
         };
-        if let ImportSource::BindingCode { token, code } = &source
+        if let ImportSource::PakeCode {
+            expected_peer,
+            direct_addresses,
+            relay_addresses,
+            expires_at_ms,
+            ..
+        }
+        | ImportSource::ShortCode {
+            expected_peer,
+            direct_addresses,
+            relay_addresses,
+            expires_at_ms,
+            ..
+        } = &source
         {
+            for address in relay_addresses {
+                let Ok(address) = asl_net::relay::relay_endpoint_config(address) else {
+                    continue;
+                };
+                let operation_id = match fresh_id() {
+                    Ok(id) => id,
+                    Err(_) => continue,
+                };
+                let _ = self.send_network_command(NetworkCommand::ReserveRelay {
+                    operation_id,
+                    address,
+                });
+            }
+            for address in direct_addresses {
+                let Ok((peer_id, kind, socket)) = asl_net::transport::parse_bootstrap_multiaddr(
+                    address,
+                    self.network_settings.address_policy(),
+                ) else {
+                    continue;
+                };
+                if peer_id != *expected_peer {
+                    continue;
+                }
+                let operation_id = match fresh_id() {
+                    Ok(id) => id,
+                    Err(_) => continue,
+                };
+                if self
+                    .send_network_command(NetworkCommand::Dial {
+                        operation_id,
+                        kind,
+                        address: socket,
+                        peer_id: expected_peer.clone(),
+                    })
+                    .is_ok()
+                {
+                    self.contact_invites.dialing.insert(
+                        expected_peer.clone(),
+                        DialAttempt {
+                            source: source.clone(),
+                            operation_id,
+                            expires_at_ms: (*expires_at_ms)
+                                .min(now_ms.saturating_add(LOOKUP_LIFETIME_MS)),
+                        },
+                    );
+                }
+            }
+        }
+        if let ImportSource::BindingCode { token, code } = &source {
             let admitted = self
                 .admission
                 .as_mut()

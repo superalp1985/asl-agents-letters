@@ -98,7 +98,7 @@ fn main() {
         [flag] if flag == "--initialize-profile" => {
             asl_app::profile_setup::initialize_core_profile(false)
         }
-        [] => asl_app::supervisor::run_from_environment(),
+        [] => run_supervisor_with_firewall(),
         [flag] if flag == "--asl-role=net" => asl_app::ipc::run_net_child(),
         [flag, mode] if flag == "--direct-inbound" => mode
             .to_str()
@@ -160,27 +160,17 @@ fn main() {
         [flag, key, mode] if flag == "--network" && key == "pause" => {
             network_control::set_pause(mode)
         }
-        [flag, key] if flag == "--network" && key == "enable" => {
-            (|| {
-                network_control::authorize(std::ffi::OsStr::new("on"), false)?;
-                network_control::set_pause(std::ffi::OsStr::new("off"))
-            })()
-        }
-        [flag, key] if flag == "--network" && key == "disable" => {
-            (|| {
-                network_control::set_pause(std::ffi::OsStr::new("on"))?;
-                network_control::authorize(std::ffi::OsStr::new("off"), false)
-            })()
-        }
-        [flag, key] if flag == "--network" && key == "start" => {
-            network_control::start()
-        }
-        [flag, key] if flag == "--network" && key == "stop" => {
-            network_control::stop()
-        }
-        [flag, key] if flag == "--network" && key == "report" => {
-            network_control::report()
-        }
+        [flag, key] if flag == "--network" && key == "enable" => (|| {
+            network_control::authorize(std::ffi::OsStr::new("on"), false)?;
+            network_control::set_pause(std::ffi::OsStr::new("off"))
+        })(),
+        [flag, key] if flag == "--network" && key == "disable" => (|| {
+            network_control::set_pause(std::ffi::OsStr::new("on"))?;
+            network_control::authorize(std::ffi::OsStr::new("off"), false)
+        })(),
+        [flag, key] if flag == "--network" && key == "start" => network_control::start(),
+        [flag, key] if flag == "--network" && key == "stop" => network_control::stop(),
+        [flag, key] if flag == "--network" && key == "report" => network_control::report(),
         [flag, key, mode] if flag == "--network" && key == "authorize" => {
             network_control::authorize(mode, false)
         }
@@ -214,6 +204,19 @@ fn export_diagnostics(destination: &std::ffi::OsStr) -> Result<(), asl_types::er
         std::env::var_os("ASL_HOME").ok_or(asl_types::error::AslError::InvalidStorageRoot)?;
     let paths = asl_app::paths::AppPaths::open_existing(std::path::Path::new(&root))?;
     asl_app::diagnostics::export(&paths, std::path::Path::new(destination))
+}
+
+fn run_supervisor_with_firewall() -> Result<(), asl_types::error::AslError> {
+    let home =
+        std::env::var_os("ASL_HOME").ok_or(asl_types::error::AslError::InvalidStorageRoot)?;
+    let paths = asl_app::paths::AppPaths::open_existing(std::path::Path::new(&home))?;
+    let settings = asl_app::network_settings::NetworkSettingsV1::load(
+        &paths.network_settings_configuration(),
+    )?;
+    if settings.auto_connect_authorized && settings.listen_on_interfaces {
+        firewall_control::set_peer_access(true, settings.tcp_port, settings.quic_port)?;
+    }
+    asl_app::supervisor::run_from_environment()
 }
 
 fn split_profile_argument(
