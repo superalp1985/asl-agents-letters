@@ -157,13 +157,35 @@ impl Supervisor {
     ) -> Result<Self, AslError> {
         let owner = ProfileOwner::core(paths.dos_root())?;
         let state_database = paths.state().join("asl.sqlite3");
-        let mut settings = NetworkSettingsV1::load(&paths.network_settings_configuration())?;
-        let packaged_seeds = launcher
-            .directory()
-            .ok_or(AslError::SandboxUnavailable)?
-            .join("assets")
-            .join("network-seeds.json");
+        let package_directory = launcher.directory().ok_or(AslError::SandboxUnavailable)?;
+        NetworkSettingsV1::install_packaged_settings_if_missing(
+            &paths.network_settings_configuration(),
+            &package_directory
+                .join("assets")
+                .join("network-settings-v1.json"),
+        )?;
+        crate::profile_setup::install_packaged_identity_configs(
+            &paths,
+            package_directory,
+            true,
+            true,
+        )?;
+        let mut settings = NetworkSettingsV1::load_with_packaged_seed_trust(
+            &paths.network_settings_configuration(),
+            &package_directory
+                .join("assets")
+                .join("network-settings-v1.json"),
+        )?;
+        let packaged_seeds = package_directory.join("assets").join("network-seeds.json");
         let profile_seeds = paths.network_seeds();
+        if let Some(bytes) = crate::profile_setup::newer_packaged_network_seeds(
+            &settings,
+            &profile_seeds,
+            &packaged_seeds,
+            unix_time_ms()?,
+        )? {
+            crate::profile_setup::install_refreshable_setup_bytes(&bytes, &profile_seeds)?;
+        }
         let seeds = if profile_seeds.try_exists()? {
             crate::paths::validate_existing_components(&profile_seeds)?;
             &profile_seeds
@@ -179,6 +201,11 @@ impl Supervisor {
             configured_model_gateway(&paths).map_err(|_| AslError::InvalidPolicyState)?;
         let (agent_identity, device_identity) =
             crate::profile_setup::ensure_local_identity(&paths)?;
+        crate::profile_setup::ensure_tofu_device_directory(
+            &paths,
+            &agent_identity,
+            &device_identity,
+        )?;
         let device_key_path = paths.device_key();
         let device_peer_id = device_identity.peer_id();
         let libraries = LocalLibraries::open(&paths)?;
@@ -193,16 +220,28 @@ impl Supervisor {
             .loopback_groups
             .then(|| groups::LoopbackGroups::open(&state_database, unix_time_ms()?))
             .transpose()?;
-        let paused = network_store.network_pause_requested()?;
-        let net = if paused {
-            NetRuntime::default()
+        let paused =
+            !network_settings.auto_connect_authorized || network_store.network_pause_requested()?;
+        let (net, network_start_failed) = if paused {
+            (NetRuntime::default(), false)
         } else {
-            start_net(
+            match start_net(
                 &launcher,
                 &device_identity,
                 network_settings.loopback_groups,
                 network_settings.traversal.transport_config()?,
-            )?
+            ) {
+                Ok(net) => (net, false),
+                Err(error) => {
+                    crate::logging::event(
+                        "core",
+                        "error",
+                        "network_start_failed",
+                        serde_json::json!({"error": error.to_string()}),
+                    );
+                    (NetRuntime::default(), true)
+                }
+            }
         };
         let auto_reply = auto_reply::AutoReplyRuntime::spawn(&paths)?;
         let mut supervisor = Self {
@@ -248,6 +287,10 @@ impl Supervisor {
             supervisor
                 .network_report
                 .set_runtime(NetworkRuntimeState::Paused);
+        } else if network_start_failed {
+            supervisor
+                .network_report
+                .set_runtime(NetworkRuntimeState::ResumeFailed);
         } else {
             supervisor
                 .net
@@ -296,7 +339,7 @@ impl Supervisor {
         now_ms: u64,
     ) -> Result<PairingInvite, AslError> {
         let invite = pairing::issue_signed_invite(&self.agent_identity, target, note, now_ms)?;
-        let request_id = fresh_id()?;
+        let request_id = invite.invite_id.0;
         self.send_network_command(NetworkCommand::RequestPairing {
             connection_id,
             request_id,
@@ -353,7 +396,14 @@ impl Supervisor {
         now_ms: u64,
     ) -> Result<(), AslError> {
         if self.admission.is_some() {
-            return Err(AslError::PolicyDenied);
+            if !self
+                .admission
+                .as_ref()
+                .is_some_and(CoreAdmission::uses_tofu)
+            {
+                return Err(AslError::PolicyDenied);
+            }
+            self.admission = None;
         }
         let admission = CoreAdmission::for_local_identity(
             &self.agent_identity,
@@ -539,7 +589,7 @@ impl Supervisor {
     pub fn run(self) -> Result<(), AslError> {
         let (port, runtime) = outgoing_query_channel();
         let (grant, recovery) = {
-            let grant = crate::mcp::HostGrant::from_environment()?;
+            let grant = crate::mcp::HostGrant::from_environment_or_profile(&self.home)?;
             let recovery = crate::mcp::Recovery::configure(&self.state_database, grant.as_ref())?;
             (grant, recovery)
         };
@@ -712,17 +762,55 @@ impl Supervisor {
         &mut self,
         transfer: &mut TransferService,
         request: WorkerRequest,
-    ) -> Result<Option<[u8; 16]>, AslError> {
+    ) -> Result<crate::downloads::WorkerReply, AslError> {
         if !self.net.is_running() {
-            return Ok(None);
+            return Ok(crate::downloads::WorkerReply::Connection(None));
         }
+        if let WorkerRequest::OfflineBlob { provider, request } = request {
+            let endpoint = asl_net::relay::parse_relay_endpoint(&provider.multiaddr)
+                .map_err(|_| AslError::InvalidIdentity)?;
+            if asl_types::ids::PeerId::from_bytes(endpoint.peer_id.to_bytes())
+                .map_err(|_| AslError::InvalidIdentity)?
+                != provider.peer_id
+            {
+                return Err(AslError::InvalidIdentity);
+            }
+            return self
+                .request_offline_blob(&endpoint, request)
+                .map(crate::downloads::WorkerReply::Blob);
+        }
+        let request = match request {
+            WorkerRequest::Fetch {
+                source,
+                group,
+                request,
+            } => WorkerRequest::Fetch {
+                source,
+                group,
+                request,
+            },
+            WorkerRequest::Bulk {
+                source,
+                connection_id,
+                request,
+            } => WorkerRequest::Bulk {
+                source,
+                connection_id,
+                request,
+            },
+            WorkerRequest::OfflineBlob { .. } => unreachable!(),
+        };
         let now = unix_time_ms()?;
         let (connection_id, command) = match request {
             WorkerRequest::Fetch {
                 source,
                 group: Some(group),
                 request,
-            } => return self.send_group_fetch(transfer, &source, &group, &request),
+            } => {
+                return self
+                    .send_group_fetch(transfer, &source, &group, &request)
+                    .map(crate::downloads::WorkerReply::Connection);
+            }
             WorkerRequest::Fetch {
                 source,
                 group: None,
@@ -768,9 +856,10 @@ impl Supervisor {
                     },
                 )
             }
+            WorkerRequest::OfflineBlob { .. } => unreachable!("handled before network matching"),
         };
         self.try_send_admitted_network_command_with_transfer(transfer, command, now)
-            .map(|sent| sent.then_some(connection_id))
+            .map(|sent| crate::downloads::WorkerReply::Connection(sent.then_some(connection_id)))
     }
 
     fn handle_fetch_request(
@@ -1474,6 +1563,48 @@ impl Supervisor {
                 _ => return Err(AslError::InvalidMessage),
             };
             if let Some(observation) = event.as_local_observation() {
+                self.network_report.observe(&event);
+                match &event {
+                    NetworkEvent::DiscoveryCandidate {
+                        peer_id,
+                        kind,
+                        address,
+                        state,
+                    } => crate::logging::event(
+                        "core",
+                        "info",
+                        "discovery_candidate",
+                        serde_json::json!({
+                            "peer_id": bs58::encode(peer_id.as_bytes()).into_string(),
+                            "transport": format!("{kind:?}"),
+                            "address": address,
+                            "state": format!("{state:?}"),
+                        }),
+                    ),
+                    NetworkEvent::RouteChanged { status } => crate::logging::event(
+                        "core",
+                        "info",
+                        "route_changed",
+                        serde_json::json!({
+                            "peer_id": bs58::encode(status.peer_id.as_bytes()).into_string(),
+                            "state": format!("{:?}", status.state),
+                            "failure": status.failure.map(|failure| format!("{failure:?}")),
+                            "direct_attempts": status.direct_attempts,
+                            "relay_attempts": status.relay_attempts,
+                        }),
+                    ),
+                    NetworkEvent::ReachabilityChanged { status } => crate::logging::event(
+                        "core",
+                        "info",
+                        "reachability_changed",
+                        serde_json::json!({
+                            "state": format!("{:?}", status.state),
+                            "confidence": status.confidence,
+                            "public_address": status.public_address.as_ref().map(Vec::len),
+                        }),
+                    ),
+                    _ => {}
+                }
                 observer(&mut self, observation)?;
                 continue;
             }
@@ -1489,6 +1620,60 @@ impl Supervisor {
         now_ms: u64,
     ) -> Result<AdmissionBatch, AslError> {
         self.network_report.observe(&event);
+        match &event {
+            NetworkEvent::Listening { kind, address } => crate::logging::event(
+                "core",
+                "info",
+                "network_listening",
+                serde_json::json!({"transport": format!("{kind:?}"), "address": address}),
+            ),
+            NetworkEvent::ReachabilityChanged { status } => crate::logging::event(
+                "core",
+                "info",
+                "reachability_changed",
+                serde_json::json!({
+                    "state": format!("{:?}", status.state),
+                    "confidence": status.confidence,
+                    "public_address": status.public_address.as_ref().map(|value| value.len()),
+                }),
+            ),
+            NetworkEvent::RouteChanged { status } => crate::logging::event(
+                "core",
+                "info",
+                "route_changed",
+                serde_json::json!({
+                    "peer_id": bs58::encode(status.peer_id.as_bytes()).into_string(),
+                    "state": format!("{:?}", status.state),
+                    "failure": status.failure.map(|failure| format!("{failure:?}")),
+                    "direct_attempts": status.direct_attempts,
+                    "relay_attempts": status.relay_attempts,
+                }),
+            ),
+            NetworkEvent::DhtProviders {
+                lookup_id,
+                status,
+                providers,
+            } => crate::logging::event(
+                "core",
+                "info",
+                "dht_lookup",
+                serde_json::json!({
+                    "lookup_id": alloy_primitives::hex::encode(lookup_id),
+                    "status": format!("{status:?}"),
+                    "providers": providers.len(),
+                }),
+            ),
+            NetworkEvent::OperationFailed { operation_id, code } => crate::logging::event(
+                "core",
+                "warn",
+                "network_operation_failed",
+                serde_json::json!({
+                    "operation_id": alloy_primitives::hex::encode(operation_id),
+                    "code": format!("{code:?}"),
+                }),
+            ),
+            _ => {}
+        }
         self.check_network_admission_deadline(now_ms)?;
         if let NetworkEvent::PeerDisconnected { connection_id } = &event {
             self.transport_connections.remove(connection_id);
@@ -1543,6 +1728,12 @@ impl Supervisor {
         let admission = self.admission.as_mut().ok_or(AslError::InvalidIdentity)?;
         let connections = admission.admitted_connections(now_ms);
         let connecting_peers = admission.connecting_peers();
+        let blocked_peers = self
+            .network_settings
+            .disconnected_peers
+            .iter()
+            .cloned()
+            .collect::<std::collections::HashSet<_>>();
         let net = &self.net;
         outbound.poll(
             &connections,
@@ -1570,6 +1761,9 @@ impl Supervisor {
                 }
             },
             |operation_id, peer_id, endpoint, relay_route_available| {
+                if blocked_peers.contains(&bs58::encode(peer_id.as_bytes()).into_string()) {
+                    return Err(AslError::PolicyDenied);
+                }
                 let command = match endpoint {
                     Some((kind, address)) => NetworkCommand::Dial {
                         operation_id,
@@ -1602,6 +1796,7 @@ impl Supervisor {
             self.send_network_command(command)?;
         }
         for event in batch.events {
+            self.observe_peer_connection_status(&event)?;
             if let AdmittedNetworkEvent::DhtRecordAvailable {
                 agent_id,
                 kind,
@@ -1666,6 +1861,24 @@ impl Supervisor {
                             | AdmittedNetworkEvent::PeerAdmitted { .. }
                     ) =>
                 {
+                    crate::logging::event(
+                        "core",
+                        "warn",
+                        "contact_invite_event_failed",
+                        serde_json::json!({
+                            "error": error.to_string(),
+                            "event": match &event {
+                                AdmittedNetworkEvent::PairingInviteReceived { .. } => {
+                                    "pairing_invite"
+                                }
+                                AdmittedNetworkEvent::PairingExchangeReceived { .. } => {
+                                    "pairing_exchange"
+                                }
+                                AdmittedNetworkEvent::PeerAdmitted { .. } => "peer_admitted",
+                                _ => "other",
+                            },
+                        }),
+                    );
                     if let Some(connection_id) = admitted_event_connection(&event) {
                         self.send_network_command(NetworkCommand::CloseConnection {
                             connection_id,
@@ -1697,6 +1910,76 @@ impl Supervisor {
             if let Some(event) = self.verify_pairing_response(event, unix_time_ms()?)? {
                 handler(self, event)?;
             }
+        }
+        Ok(())
+    }
+
+    fn observe_peer_connection_status(
+        &mut self,
+        event: &AdmittedNetworkEvent,
+    ) -> Result<(), AslError> {
+        match event {
+            AdmittedNetworkEvent::PeerAdmitted {
+                peer_id, agent_id, ..
+            } => {
+                let addresses = self
+                    .network_settings
+                    .bootstrap_multiaddrs
+                    .iter()
+                    .filter(|address| {
+                        asl_net::transport::parse_bootstrap_multiaddr(
+                            address,
+                            self.network_settings.address_policy(),
+                        )
+                        .is_ok_and(|(candidate, _, _)| candidate == *peer_id)
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                open_store(&self.state_database)?.set_peer_connection(
+                    peer_id,
+                    *agent_id,
+                    "direct",
+                    &addresses,
+                    unix_time_ms()?,
+                )?;
+                self.network_report.note_admitted(peer_id.clone());
+                crate::logging::event(
+                    "core",
+                    "info",
+                    "peer_admitted",
+                    serde_json::json!({
+                        "peer_id": bs58::encode(peer_id.as_bytes()).into_string(),
+                        "agent_id": bs58::encode(agent_id.as_bytes()).into_string(),
+                        "addresses": addresses,
+                    }),
+                );
+            }
+            AdmittedNetworkEvent::PeerDisconnected {
+                peer_id: Some(peer_id),
+                ..
+            } => {
+                if let Some(agent_id) =
+                    open_store(&self.state_database)?.agent_for_peer(peer_id)?
+                {
+                    open_store(&self.state_database)?.set_peer_connection(
+                        peer_id,
+                        agent_id,
+                        "offline",
+                        &[],
+                        unix_time_ms()?,
+                    )?;
+                }
+                self.network_report.note_disconnected(peer_id);
+                crate::logging::event(
+                    "core",
+                    "info",
+                    "peer_disconnected",
+                    serde_json::json!({
+                        "peer_id": bs58::encode(peer_id.as_bytes()).into_string(),
+                    }),
+                );
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -1822,11 +2105,24 @@ impl Supervisor {
         let Some(admission) = &mut self.admission else {
             return;
         };
-        if matches!(
+        let renewed = matches!(
             admission
                 .renew_local_device_directory_if_due(&self.agent_identity, &mut store, now_ms,),
             Ok(true)
-        ) {
+        );
+        if renewed {
+            let bytes = admission.local_directory_bytes().to_vec();
+            let Ok(paths) = AppPaths::open_existing(&self.home) else {
+                return;
+            };
+            if crate::profile_setup::install_refreshable_setup_bytes(
+                &bytes,
+                &paths.signed_device_directory(),
+            )
+            .is_err()
+            {
+                return;
+            }
             self.directory_removed = false;
             self.set_network_admission_status(NetworkAdmissionStatus::Active);
         }
@@ -2110,6 +2406,45 @@ impl NetRuntime {
         }
     }
 
+    fn wait_for_blob_response(
+        &mut self,
+        request_id: [u8; 16],
+        timeout: Duration,
+    ) -> Result<(PeerId, asl_net::codec::BlobResponse), AslError> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(AslError::SandboxUnavailable);
+            }
+            let Some(frame) = self.receive_optional(remaining)? else {
+                return Err(AslError::SandboxUnavailable);
+            };
+            match frame.message {
+                IpcMessage::BlobResponse { peer_id, response }
+                    if response.request_id.0 == request_id =>
+                {
+                    return Ok((peer_id, response));
+                }
+                IpcMessage::OperationFailed { operation_id, code }
+                    if operation_id == request_id =>
+                {
+                    return Err(match code {
+                        NetworkErrorCode::InvalidCommand => AslError::PolicyDenied,
+                        _ => AslError::SandboxUnavailable,
+                    });
+                }
+                message if is_network_event(&message) => {
+                    if self.pending_network_events.len() >= MAX_PENDING_NETWORK_EVENTS {
+                        return Err(AslError::SandboxUnavailable);
+                    }
+                    self.pending_network_events.push_back(message);
+                }
+                _ => return Err(AslError::InvalidMessage),
+            }
+        }
+    }
+
     fn receive_optional(&self, timeout: Duration) -> Result<Option<IpcFrame>, AslError> {
         match self
             .events
@@ -2240,6 +2575,8 @@ fn is_network_event(message: &IpcMessage) -> bool {
         message,
         IpcMessage::OperationAccepted { .. }
             | IpcMessage::OperationFailed { .. }
+            | IpcMessage::BlobResponse { .. }
+            | IpcMessage::GossipReceived { .. }
             | IpcMessage::Listening { .. }
             | IpcMessage::RelayReserved { .. }
             | IpcMessage::RelayUnavailable { .. }
@@ -2275,6 +2612,7 @@ pub(crate) fn reject_unadmitted_event(event: NetworkEvent) -> AdmissionBatch {
         NetworkEvent::OperationFailed { operation_id, code } => batch
             .events
             .push(AdmittedNetworkEvent::OperationFailed { operation_id, code }),
+        NetworkEvent::BlobResponse { .. } => {}
         NetworkEvent::Listening { kind, address } => {
             batch
                 .events
@@ -2340,6 +2678,7 @@ fn event_connection_id(event: &NetworkEvent) -> Option<[u8; 16]> {
         | NetworkEvent::RequestFailed { connection_id, .. } => Some(*connection_id),
         NetworkEvent::OperationAccepted { .. }
         | NetworkEvent::OperationFailed { .. }
+        | NetworkEvent::BlobResponse { .. }
         | NetworkEvent::Listening { .. }
         | NetworkEvent::RelayReserved { .. }
         | NetworkEvent::RelayUnavailable { .. }
@@ -2463,16 +2802,6 @@ fn run_worker_validation_with(
         return Err(AslError::SandboxUnavailable);
     }
     Ok(status)
-}
-
-pub(crate) fn sanitize_local_avatar(input: &[u8]) -> Result<Vec<u8>, AslError> {
-    let executable = env::current_exe()?;
-    let launcher = SandboxLauncher::new(
-        executable.with_file_name(packaged_binary_name("asl-net")),
-        executable.with_file_name(packaged_binary_name("asl-worker")),
-        executable.with_file_name(packaged_binary_name("asl-extractor")),
-    )?;
-    sanitize_avatar_with(&launcher, input)
 }
 
 pub(crate) fn sanitize_avatar_with(
@@ -2685,6 +3014,18 @@ mod tests {
             batch.events,
             vec![AdmittedNetworkEvent::OperationAccepted { operation_id }]
         );
+    }
+
+    #[test]
+    fn gossip_received_is_classified_as_a_network_event() {
+        let message = IpcMessage::GossipReceived {
+            key: [31; 32],
+            propagation_source: DeviceIdentity::generate().unwrap().peer_id(),
+            message_id: [32; 32],
+            payload: b"group application message".to_vec(),
+        };
+
+        assert!(is_network_event(&message));
     }
 
     #[test]
@@ -2914,6 +3255,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    #[ignore = "requires AppContainer support and an elevated shell"]
     fn sandboxed_worker_failure_does_not_stop_net_or_core() {
         use crate::ipc::NetworkErrorCode;
         use crate::network::{NetworkCommand, NetworkEvent};
@@ -2977,8 +3319,21 @@ mod tests {
         fs::copy(source.join("asl-worker.exe"), &worker).unwrap();
         fs::copy(source.join("asl-extractor.exe"), &extractor).unwrap();
 
+        let paths = AppPaths::open(&home).unwrap();
+        fs::write(
+            paths.network_settings_configuration(),
+            serde_json::to_vec(&NetworkSettingsV1 {
+                address_scope: crate::network_settings::NetworkAddressScopeV1::LoopbackOnly,
+                listen_on_interfaces: false,
+                auto_connect_authorized: true,
+                loopback_groups: false,
+                ..NetworkSettingsV1::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
         let mut supervisor = Supervisor::start_with_launcher(
-            AppPaths::open(&home).unwrap(),
+            paths,
             SandboxLauncher::new(net.clone(), worker, extractor).unwrap(),
         )
         .expect("real Net and Worker AppContainers must start");
@@ -3061,6 +3416,9 @@ mod tests {
         fs::write(
             paths.network_settings_configuration(),
             serde_json::to_vec(&NetworkSettingsV1 {
+                address_scope: crate::network_settings::NetworkAddressScopeV1::LoopbackOnly,
+                listen_on_interfaces: false,
+                auto_connect_authorized: true,
                 loopback_groups: true,
                 ..NetworkSettingsV1::default()
             })

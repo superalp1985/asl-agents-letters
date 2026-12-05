@@ -10,6 +10,7 @@ use std::{
 use asl_policy::LocalPipeServer;
 use asl_types::error::{AslError, ErrorCode};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     sync::{broadcast, oneshot, watch},
@@ -19,7 +20,7 @@ use tokio::{
 use crate::{
     OutgoingQueryPort,
     agent_mail::{InboxDecision, MailEvent, MailPort},
-    downloads::DownloadPort,
+    downloads::{DownloadEvent, DownloadJob, DownloadPort},
     network_identity::NetworkAdmissionStatus,
 };
 
@@ -228,6 +229,8 @@ async fn serve(
         "send_file": !is_recovery && grant.groups_admin && mail.is_some(),
         "groups_admin": !is_recovery && grant.groups_admin && mail.is_some(),
         "contacts_manage": !is_recovery && grant.contacts_manage && mail.is_some(),
+        "direct_messages": !is_recovery && grant.contacts_manage && grant.expressions && mail.is_some(),
+        "direct_files": !is_recovery && grant.contacts_manage && grant.groups_admin && mail.is_some(),
         "act_history": !is_recovery && grant.act_history && mail.is_some(),
         "request_context": !is_recovery && grant.expressions && push && mail.is_some(),
         "confirm_context": !is_recovery && grant.expressions && push && mail.is_some(),
@@ -319,6 +322,10 @@ async fn serve(
                     | Request::ActHistorySearch(_)
                     | Request::ContactLookup(_)
                     | Request::ContactStatus
+                    | Request::SendDirectMessage(_)
+                    | Request::DirectMessageInbox(_)
+                    | Request::SendDirectFile(_)
+                    | Request::FetchDirectFile(_)
                     | Request::GroupList
                     | Request::GroupCreate
                     | Request::GroupMembers(_)
@@ -340,6 +347,18 @@ async fn serve(
                     }
                     Request::ContactLookup(args) => contact_lookup(mail, grant, args).await,
                     Request::ContactStatus => contact_status(mail, grant).await,
+                    Request::SendDirectMessage(args) => {
+                        send_direct_message(mail, grant, args).await
+                    }
+                    Request::DirectMessageInbox(args) => {
+                        direct_message_inbox(mail, grant, args).await
+                    }
+                    Request::SendDirectFile(args) => {
+                        send_direct_file(mail, grant, args).await
+                    }
+                    Request::FetchDirectFile(args) => {
+                        fetch_direct_file(mail, downloads, grant, args).await
+                    }
                     Request::SendContextExpression(args) => {
                         send_context_expression(mail, grant, args).await
                     }
@@ -681,6 +700,131 @@ async fn contact_status(mail: Option<&MailPort>, grant: &HostGrant) -> Result<Va
         .filter(|_| grant.contacts_manage)
         .ok_or(ErrorCode::PolicyDenied)?;
     mail.contact_status().await.map_err(error_code)
+}
+
+async fn send_direct_message(
+    mail: Option<&MailPort>,
+    grant: &HostGrant,
+    args: super::contract::SendDirectMessageArgs,
+) -> Result<Value, ErrorCode> {
+    let mail = mail
+        .filter(|_| grant.contacts_manage && grant.expressions)
+        .ok_or(ErrorCode::PolicyDenied)?;
+    let (agent, text) = args.validate()?;
+    mail.send_direct_message(agent, text)
+        .await
+        .map_err(error_code)
+}
+
+async fn direct_message_inbox(
+    mail: Option<&MailPort>,
+    grant: &HostGrant,
+    args: super::contract::DirectMessageInboxArgs,
+) -> Result<Value, ErrorCode> {
+    let mail = mail
+        .filter(|_| grant.contacts_manage && grant.expressions)
+        .ok_or(ErrorCode::PolicyDenied)?;
+    mail.direct_message_inbox(args.limit.unwrap_or(50) as usize)
+        .await
+        .map_err(error_code)
+}
+
+async fn send_direct_file(
+    mail: Option<&MailPort>,
+    grant: &HostGrant,
+    args: super::contract::SendDirectFileArgs,
+) -> Result<Value, ErrorCode> {
+    let mail = mail
+        .filter(|_| grant.contacts_manage && grant.groups_admin)
+        .ok_or(ErrorCode::PolicyDenied)?;
+    let (agent, content_id, media_kind) = args.validate()?;
+    mail.send_direct_file(agent, content_id, media_kind)
+        .await
+        .map_err(error_code)
+}
+
+async fn fetch_direct_file(
+    mail: Option<&MailPort>,
+    downloads: &DownloadPort,
+    grant: &HostGrant,
+    args: super::contract::FetchDirectFileArgs,
+) -> Result<Value, ErrorCode> {
+    let mail = mail
+        .filter(|_| grant.contacts_manage && grant.groups_admin)
+        .ok_or(ErrorCode::PolicyDenied)?;
+    let offer_id = parse_id(&args.offer_id)?;
+    let destination = PathBuf::from(args.output_path);
+    if !destination.is_absolute()
+        || destination
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return Err(ErrorCode::InvalidMessage);
+    }
+    let parent = destination.parent().ok_or(ErrorCode::InvalidMessage)?;
+    if !parent.is_dir() {
+        return Err(ErrorCode::NotFound);
+    }
+    let filename = destination
+        .file_name()
+        .and_then(|value| value.to_str())
+        .ok_or(ErrorCode::InvalidMessage)?
+        .to_owned();
+    let inbox = mail
+        .authorize_inbox(parent.to_path_buf(), 64 << 30)
+        .await
+        .map_err(error_code)?;
+    let mut selection = mail
+        .claim_offer(offer_id, inbox, grant.scope)
+        .await
+        .map_err(error_code)?;
+    selection.filename = filename;
+    let ticket = downloads
+        .submit(DownloadJob::Fetch(Box::new(selection)))
+        .map_err(error_code)?;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10 * 60);
+    loop {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(ErrorCode::Timeout);
+        }
+        match ticket.try_recv().map_err(error_code)? {
+            Some(DownloadEvent::Completed(info)) => {
+                let (bytes, sha256) = hash_file(&info.destination_path).map_err(error_code)?;
+                return Ok(json!({
+                    "schema": "asl-file-get-v1",
+                    "state": "complete",
+                    "offer_id": alloy_primitives::hex::encode(offer_id.0),
+                    "content_id": alloy_primitives::hex::encode(info.content_id.0),
+                    "path": info.destination_path,
+                    "bytes": bytes,
+                    "sha256": sha256,
+                }));
+            }
+            Some(DownloadEvent::Failed(error)) => return Err(error_code(error)),
+            Some(
+                DownloadEvent::AwaitingApproval { .. }
+                | DownloadEvent::ContextCandidate { .. }
+                | DownloadEvent::Started(_),
+            )
+            | None => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+        }
+    }
+}
+
+fn hash_file(path: &Path) -> Result<(u64, String), AslError> {
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut bytes = 0u64;
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = std::io::Read::read(&mut file, &mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        bytes = bytes.saturating_add(read as u64);
+    }
+    Ok((bytes, alloy_primitives::hex::encode(hasher.finalize())))
 }
 
 async fn direct_open(

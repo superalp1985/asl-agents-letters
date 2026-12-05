@@ -198,6 +198,63 @@ fn completed_context_download_is_cached_only_for_the_offered_reference() {
 }
 
 #[test]
+fn offline_blob_chunks_complete_only_after_local_download_approval() {
+    let fixture = Fixture::new();
+    let bytes = vec![0x6d; 1_100_000];
+    let request = fixture.valid_request(&bytes);
+    let mut broker = fixture.open_with_mode(DownloadMode::Ask);
+    let DownloadStart::Pending {
+        approval_id,
+        transfer_id,
+    } = broker.request_download(&request).unwrap()
+    else {
+        panic!("ask mode must wait for the local download approval");
+    };
+    let protected_reference = b"platform-protected offline reference";
+    broker
+        .set_offline_blob_reference(&transfer_id, protected_reference)
+        .unwrap();
+    drop(broker);
+    let mut broker = fixture.open();
+    assert_eq!(
+        broker.offline_blob_reference(&transfer_id).unwrap(),
+        Some(protected_reference.to_vec())
+    );
+    assert!(
+        broker
+            .write_offline_chunk(transfer_id.clone(), 0, &fixture.peer, &bytes[..1_048_576])
+            .is_err()
+    );
+
+    broker.decide_download(approval_id, true).unwrap();
+    let info = broker
+        .begin_approved_download(&request, approval_id)
+        .unwrap();
+    broker
+        .write_offline_chunk(
+            info.transfer_id.clone(),
+            0,
+            &fixture.peer,
+            &bytes[..1_048_576],
+        )
+        .unwrap();
+    broker
+        .write_offline_chunk(
+            info.transfer_id.clone(),
+            1,
+            &fixture.peer,
+            &bytes[1_048_576..],
+        )
+        .unwrap();
+    let complete = broker.complete(info.transfer_id).unwrap();
+    assert_eq!(complete.state, "complete");
+    assert_eq!(
+        fs::read(fixture.destination.join("item.bin")).unwrap(),
+        bytes
+    );
+}
+
+#[test]
 fn recovered_download_decision_is_read_only_and_bound_to_the_original_grant() {
     let fixture = Fixture::new();
     let mut broker = fixture.open_with_mode(DownloadMode::Ask);

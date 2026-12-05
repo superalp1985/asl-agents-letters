@@ -11,6 +11,7 @@ pub const MAX_CONTACT_INVITE_LIFETIME_MS: u64 = 24 * 60 * 60 * 1_000;
 const INVITE_PROVENANCE_SETTING_PREFIX: &str = "contacts.invite_provenance.v1.";
 const PROMPT_PROVENANCE_SETTING_PREFIX: &str = "contacts.prompt_provenance.v1.";
 const INVITE_ATTEMPT_SETTING_PREFIX: &str = "contacts.invite_attempt.v1.";
+const INVITE_AUTO_ACCEPT_SETTING_PREFIX: &str = "contacts.invite_auto_accept.v1.";
 const MAX_PENDING_CONTACT_INVITES_PER_AGENT: i64 = 4;
 const MAX_PENDING_CONTACT_INVITES: i64 = 64;
 const MAX_PENDING_CONTACT_INVITE_PROMPTS: i64 = 64;
@@ -102,6 +103,14 @@ pub struct ContactInviteAction {
     pub action_id: i64,
     pub kind: ContactInviteActionKind,
     pub payload: ContactInviteActionPayload,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContactInviteActionStatus {
+    pub action_id: i64,
+    pub kind: ContactInviteActionKind,
+    pub state: String,
+    pub result: Option<String>,
 }
 
 impl Store {
@@ -410,6 +419,12 @@ impl Store {
                 [invite_attempt_setting_key(invite_id)],
             )
             .map_err(database_error)?;
+        transaction
+            .execute(
+                "DELETE FROM settings WHERE key=?1",
+                [invite_auto_accept_key(invite_id)],
+            )
+            .map_err(database_error)?;
         let receipt = transaction
             .execute(
                 "INSERT INTO contact_invite_receipts(
@@ -456,6 +471,12 @@ impl Store {
                     [invite_attempt_setting_key(invite_id)],
                 )
                 .map_err(database_error)?;
+            self.connection
+                .execute(
+                    "DELETE FROM settings WHERE key=?1",
+                    [invite_auto_accept_key(invite_id)],
+                )
+                .map_err(database_error)?;
         }
         Ok(changed == 1)
     }
@@ -489,6 +510,12 @@ impl Store {
                         [provenance_setting_key(Id128(bytes))],
                     )
                     .map_err(database_error)?;
+                self.connection
+                    .execute(
+                        "DELETE FROM settings WHERE key=?1",
+                        [invite_auto_accept_key(Id128(bytes))],
+                    )
+                    .map_err(database_error)?;
             }
         }
         self.connection
@@ -497,6 +524,43 @@ impl Store {
                 [now_ms as i64],
             )
             .map_err(database_error)
+    }
+
+    pub fn set_contact_invite_auto_accept(
+        &self,
+        invite_id: Id128,
+        enabled: bool,
+        now_ms: u64,
+    ) -> Result<(), AslError> {
+        if invite_id.0 == [0; 16] || now_ms > i64::MAX as u64 {
+            return Err(AslError::InvalidMessage);
+        }
+        if enabled {
+            self.set_setting(
+                &invite_auto_accept_key(invite_id),
+                "true",
+                now_ms as i64,
+            )
+        } else {
+            self.connection
+                .execute(
+                    "DELETE FROM settings WHERE key=?1",
+                    [invite_auto_accept_key(invite_id)],
+                )
+                .map_err(database_error)?;
+            Ok(())
+        }
+    }
+
+    pub fn contact_invite_auto_accept(&self, invite_id: Id128) -> Result<bool, AslError> {
+        if invite_id.0 == [0; 16] {
+            return Err(AslError::InvalidMessage);
+        }
+        match crate::read_setting(&self.connection, &invite_auto_accept_key(invite_id))?.as_deref() {
+            Some("true") => Ok(true),
+            Some("false") | None => Ok(false),
+            _ => Err(AslError::InvalidDatabase),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -925,6 +989,36 @@ impl Store {
             .map_err(database_error)?;
         Ok(())
     }
+
+    pub fn recent_contact_invite_actions(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<ContactInviteActionStatus>, AslError> {
+        let limit = i64::try_from(limit.clamp(1, MAX_ACTION_HISTORY as usize))
+            .map_err(|_| AslError::InvalidMessage)?;
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT action_id,kind,state,result
+                 FROM contact_invite_actions
+                 ORDER BY action_id DESC LIMIT ?1",
+            )
+            .map_err(database_error)?;
+        statement
+            .query_map([limit], |row| {
+                let kind: String = row.get(1)?;
+                Ok(ContactInviteActionStatus {
+                    action_id: row.get(0)?,
+                    kind: ContactInviteActionKind::parse(&kind)
+                        .map_err(|_| rusqlite::Error::InvalidQuery)?,
+                    state: row.get(2)?,
+                    result: row.get(3)?,
+                })
+            })
+            .map_err(database_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(database_error)
+    }
 }
 
 fn normalize_note(note: &str) -> Result<Option<&str>, AslError> {
@@ -1000,6 +1094,13 @@ fn provenance_setting_key(invite_id: Id128) -> String {
 fn invite_attempt_setting_key(invite_id: Id128) -> String {
     format!(
         "{INVITE_ATTEMPT_SETTING_PREFIX}{}",
+        hex::encode(invite_id.0)
+    )
+}
+
+fn invite_auto_accept_key(invite_id: Id128) -> String {
+    format!(
+        "{INVITE_AUTO_ACCEPT_SETTING_PREFIX}{}",
         hex::encode(invite_id.0)
     )
 }

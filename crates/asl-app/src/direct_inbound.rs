@@ -269,7 +269,7 @@ mod tests {
             let dirname = libp2p_identity::PeerId::random().to_string();
             let temp = std::env::temp_dir().join(format!("asl-inbound-{dirname}"));
             fs::create_dir(&temp).unwrap();
-            let f = Self(temp);
+            let f = Self(temp.canonicalize().unwrap());
             let mut store = open_direct_store(&f.path()).unwrap();
             let db = Connection::open(f.path()).unwrap();
             db.execute(

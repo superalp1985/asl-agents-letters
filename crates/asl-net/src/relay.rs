@@ -3,16 +3,24 @@ use std::{io, net::SocketAddr, str::FromStr, time::Duration};
 use libp2p::{
     Multiaddr, SwarmBuilder,
     futures::StreamExt,
+    identify,
     identity::{Keypair, PeerId},
-    noise, relay,
+    kad, noise, relay, request_response,
     swarm::{NetworkBehaviour, Swarm, SwarmEvent},
     tcp, yamux,
 };
 
 use crate::transport::{TransportKind, socket_endpoint};
+use crate::{
+    address_policy::{AddressPolicy, validate_multiaddr},
+    blob_store::BlobStore,
+    codec::{BLOB_PROTOCOL, BlobCodec, BlobOperation, BlobRequest, BlobResponse, BlobStatus},
+    dht::BoundedRecordStore,
+};
 
 const MAX_RELAY_LISTENERS: usize = 16;
 pub const MAX_RELAY_ENDPOINT_BYTES: usize = 512;
+const MAX_BLOB_CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RelayServerLimits {
@@ -88,20 +96,59 @@ impl RelayServerLimits {
 }
 
 #[derive(NetworkBehaviour)]
-#[behaviour(to_swarm = "relay::Event")]
+#[behaviour(to_swarm = "RelayServerEvent")]
 struct RelayServerBehaviour {
     relay: relay::Behaviour,
+    identify: identify::Behaviour,
+    dht: kad::Behaviour<BoundedRecordStore>,
+    blob: request_response::Behaviour<BlobCodec>,
+}
+
+#[derive(Debug)]
+enum RelayServerEvent {
+    Relay,
+    Identify(Box<identify::Event>),
+    Kad,
+    Blob(request_response::Event<BlobRequest, BlobResponse>),
+}
+
+impl From<relay::Event> for RelayServerEvent {
+    fn from(_: relay::Event) -> Self {
+        Self::Relay
+    }
+}
+
+impl From<identify::Event> for RelayServerEvent {
+    fn from(value: identify::Event) -> Self {
+        Self::Identify(Box::new(value))
+    }
+}
+
+impl From<kad::Event> for RelayServerEvent {
+    fn from(_: kad::Event) -> Self {
+        Self::Kad
+    }
+}
+
+impl From<request_response::Event<BlobRequest, BlobResponse>> for RelayServerEvent {
+    fn from(value: request_response::Event<BlobRequest, BlobResponse>) -> Self {
+        Self::Blob(value)
+    }
 }
 
 pub struct RelayServer {
     swarm: Swarm<RelayServerBehaviour>,
     listeners: usize,
+    blob_store: Option<BlobStore>,
+    blob_cleanup_interval: Option<Duration>,
 }
 
 impl RelayServer {
     pub fn new(identity: Keypair, limits: RelayServerLimits) -> io::Result<Self> {
         let relay_config = limits.into_libp2p_config()?;
         let peer_id = identity.public().to_peer_id();
+        let dht_store = BoundedRecordStore::new(peer_id);
+        let dht_config = kad::Config::new(libp2p::StreamProtocol::new("/asl/kad/1.0.0"));
         let swarm = SwarmBuilder::with_existing_identity(identity)
             .with_tokio()
             .with_tcp(
@@ -111,15 +158,47 @@ impl RelayServer {
             )
             .map_err(io::Error::other)?
             .with_quic()
-            .with_behaviour(|_| RelayServerBehaviour {
-                relay: relay::Behaviour::new(peer_id, relay_config),
+            .with_behaviour(|key| {
+                let mut dht = kad::Behaviour::with_config(peer_id, dht_store, dht_config);
+                dht.set_mode(Some(kad::Mode::Server));
+                RelayServerBehaviour {
+                    relay: relay::Behaviour::new(peer_id, relay_config),
+                    identify: identify::Behaviour::new(
+                        identify::Config::new("/asl/identify/1.0.0".to_owned(), key.public())
+                            .with_agent_version(format!("asl-infra/{}", env!("CARGO_PKG_VERSION"))),
+                    ),
+                    dht,
+                    blob: request_response::Behaviour::with_codec(
+                        BlobCodec,
+                        [(BLOB_PROTOCOL, request_response::ProtocolSupport::Full)],
+                        request_response::Config::default(),
+                    ),
+                }
             })
             .map_err(io::Error::other)?
             .build();
         Ok(Self {
             swarm,
             listeners: 0,
+            blob_store: None,
+            blob_cleanup_interval: None,
         })
+    }
+
+    pub fn enable_blob_store(
+        &mut self,
+        root: impl AsRef<std::path::Path>,
+        byte_quota: u64,
+        ttl: Duration,
+    ) -> Result<(), crate::blob_store::BlobStoreError> {
+        if ttl.is_zero() {
+            return Err(crate::blob_store::BlobStoreError::Io(io::Error::from(
+                io::ErrorKind::InvalidInput,
+            )));
+        }
+        self.blob_store = Some(BlobStore::open(root, byte_quota, ttl)?);
+        self.blob_cleanup_interval = Some(ttl.min(MAX_BLOB_CLEANUP_INTERVAL));
+        Ok(())
     }
 
     pub fn peer_id(&self) -> PeerId {
@@ -157,30 +236,138 @@ impl RelayServer {
     }
 
     pub async fn next_event(&mut self) -> io::Result<Multiaddr> {
+        let mut cleanup_interval = tokio::time::interval(
+            self.blob_cleanup_interval
+                .unwrap_or(MAX_BLOB_CLEANUP_INTERVAL),
+        );
+        cleanup_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            match self.swarm.select_next_some().await {
-                SwarmEvent::NewListenAddr { mut address, .. } => {
-                    if matches!(
-                        address.iter().last(),
-                        Some(libp2p::multiaddr::Protocol::P2p(peer_id))
-                            if peer_id == self.peer_id()
-                    ) {
-                        address.pop();
+            tokio::select! {
+                event = self.swarm.select_next_some() => {
+                    match event {
+                        SwarmEvent::Behaviour(RelayServerEvent::Identify(event)) => {
+                            if let identify::Event::Received { peer_id, info, .. } = *event {
+                                self.add_identified_peer(peer_id, info);
+                            }
+                        }
+                        SwarmEvent::Behaviour(RelayServerEvent::Blob(
+                            request_response::Event::Message {
+                                message:
+                                    request_response::Message::Request {
+                                        request, channel, ..
+                                    },
+                                ..
+                            },
+                        )) => {
+                            let response = self.handle_blob_request(request);
+                            let _ = self
+                                .swarm
+                                .behaviour_mut()
+                                .blob
+                                .send_response(channel, response);
+                        }
+                        SwarmEvent::NewListenAddr { mut address, .. } => {
+                            if matches!(
+                                address.iter().last(),
+                                Some(libp2p::multiaddr::Protocol::P2p(peer_id))
+                                    if peer_id == self.peer_id()
+                            ) {
+                                address.pop();
+                            }
+                            if let Ok((kind, socket)) =
+                                parse_relay_listen_multiaddr(&address.to_string())
+                                && !socket.ip().is_unspecified()
+                            {
+                                self.add_external_address(kind, socket)?;
+                            }
+                            return Ok(address);
+                        }
+                        SwarmEvent::ListenerError { .. } | SwarmEvent::ListenerClosed { .. } => {
+                            return Err(io::Error::other("relay listener stopped"));
+                        }
+                        SwarmEvent::Behaviour(RelayServerEvent::Relay)
+                        | SwarmEvent::Behaviour(RelayServerEvent::Kad)
+                        | SwarmEvent::Behaviour(RelayServerEvent::Blob(_)) => {}
+                        _ => {}
                     }
-                    if let Ok((kind, socket)) = parse_relay_listen_multiaddr(&address.to_string())
-                        && !socket.ip().is_unspecified()
-                    {
-                        self.add_external_address(kind, socket)?;
+                }
+                _ = cleanup_interval.tick(), if self.blob_cleanup_interval.is_some() => {
+                    if let Some(store) = self.blob_store.as_mut() {
+                        store
+                            .cleanup_expired(std::time::SystemTime::now())
+                            .map_err(io::Error::other)?;
                     }
-                    return Ok(address);
                 }
-                SwarmEvent::ListenerError { .. } | SwarmEvent::ListenerClosed { .. } => {
-                    return Err(io::Error::other("relay listener stopped"));
-                }
-                SwarmEvent::Behaviour(_) => {}
-                _ => {}
             }
         }
+    }
+
+    fn add_identified_peer(&mut self, peer_id: PeerId, info: identify::Info) {
+        if info.public_key.to_peer_id() != peer_id
+            || !info
+                .protocols
+                .iter()
+                .any(|protocol| protocol.as_ref() == "/asl/kad/1.0.0")
+        {
+            return;
+        }
+        for mut address in info.listen_addrs {
+            match address.iter().last() {
+                Some(libp2p::multiaddr::Protocol::P2p(address_peer)) if address_peer == peer_id => {
+                }
+                Some(libp2p::multiaddr::Protocol::P2p(_)) => continue,
+                _ => address.push(libp2p::multiaddr::Protocol::P2p(peer_id)),
+            }
+            if validate_multiaddr(AddressPolicy::InternetOnly, &peer_id, &address).is_ok() {
+                self.swarm
+                    .behaviour_mut()
+                    .dht
+                    .add_address(&peer_id, address);
+            }
+        }
+    }
+
+    fn handle_blob_request(&mut self, request: BlobRequest) -> BlobResponse {
+        let mut response = BlobResponse {
+            request_id: request.request_id,
+            status: BlobStatus::Rejected,
+            payload: Vec::new(),
+        };
+        let Some(store) = self.blob_store.as_mut() else {
+            return response;
+        };
+        match request.operation {
+            BlobOperation::Store => {
+                let now = std::time::SystemTime::now();
+                let Some(expires_at) = unix_millis_to_system_time(request.expires_at_ms) else {
+                    return response;
+                };
+                if store
+                    .put(
+                        request.blob_id,
+                        request.chunk_index,
+                        &request.payload,
+                        expires_at,
+                        now,
+                    )
+                    .is_ok()
+                {
+                    response.status = BlobStatus::Stored;
+                }
+            }
+            BlobOperation::Fetch => {
+                let now = std::time::SystemTime::now();
+                match store.get(request.blob_id, request.chunk_index, now) {
+                    Ok(Some(payload)) => {
+                        response.status = BlobStatus::Data;
+                        response.payload = payload;
+                    }
+                    Ok(None) => response.status = BlobStatus::NotFound,
+                    Err(_) => {}
+                }
+            }
+        }
+        response
     }
 
     pub async fn run(mut self) -> io::Result<()> {
@@ -188,6 +375,10 @@ impl RelayServer {
             self.next_event().await?;
         }
     }
+}
+
+fn unix_millis_to_system_time(value: u64) -> Option<std::time::SystemTime> {
+    std::time::UNIX_EPOCH.checked_add(Duration::from_millis(value))
 }
 
 pub fn relay_multiaddr(
@@ -382,6 +573,95 @@ mod tests {
         let expected = key.public().to_peer_id();
         let server = RelayServer::new(key, RelayServerLimits::default()).unwrap();
         assert_eq!(server.peer_id(), expected);
+        assert_eq!(
+            server.swarm.behaviour().dht.mode(),
+            libp2p::kad::Mode::Server
+        );
+    }
+
+    #[test]
+    fn bootstrap_server_routes_public_addresses_from_identified_dht_peers() {
+        let key = Keypair::generate_ed25519();
+        let mut server = RelayServer::new(key, RelayServerLimits::default()).unwrap();
+        let remote = Keypair::generate_ed25519();
+        let peer_id = remote.public().to_peer_id();
+        let accepted: Multiaddr = format!("/ip4/8.8.8.8/tcp/4001/p2p/{peer_id}")
+            .parse()
+            .unwrap();
+        let private: Multiaddr = format!("/ip4/192.168.1.5/tcp/4001/p2p/{peer_id}")
+            .parse()
+            .unwrap();
+
+        server.add_identified_peer(
+            peer_id,
+            identify::Info {
+                public_key: remote.public(),
+                protocol_version: "/asl/identify/1.0.0".into(),
+                agent_version: "asl-test".into(),
+                listen_addrs: vec![accepted.clone(), private],
+                protocols: vec![libp2p::StreamProtocol::new("/asl/kad/1.0.0")],
+                observed_addr: "/ip4/8.8.4.4/tcp/4001".parse().unwrap(),
+                signed_peer_record: None,
+            },
+        );
+
+        let matching = server
+            .swarm
+            .behaviour_mut()
+            .dht
+            .kbuckets()
+            .flat_map(|bucket| {
+                bucket
+                    .iter()
+                    .filter(|entry| entry.node.key.preimage() == &peer_id)
+                    .flat_map(|entry| entry.node.value.iter().cloned().collect::<Vec<_>>())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(matching, vec![accepted]);
+    }
+
+    #[test]
+    fn relay_blob_service_stores_and_returns_opaque_chunks() {
+        let key = Keypair::generate_ed25519();
+        let mut server = RelayServer::new(key, RelayServerLimits::default()).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        server
+            .enable_blob_store(directory.path(), 1024 * 1024, Duration::from_secs(60 * 60))
+            .unwrap();
+        let now = std::time::SystemTime::now();
+        let expires = now + Duration::from_secs(30 * 60);
+        let now_ms = now
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let expires_at_ms = expires
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let ciphertext = vec![0xa5; 32 * 1024];
+
+        let stored = server.handle_blob_request(BlobRequest {
+            operation: BlobOperation::Store,
+            request_id: asl_types::ids::Id128([1; 16]),
+            blob_id: [2; 32],
+            chunk_index: 4,
+            expires_at_ms,
+            payload: ciphertext.clone(),
+        });
+        assert_eq!(stored.status, BlobStatus::Stored);
+
+        let fetched = server.handle_blob_request(BlobRequest {
+            operation: BlobOperation::Fetch,
+            request_id: asl_types::ids::Id128([3; 16]),
+            blob_id: [2; 32],
+            chunk_index: 4,
+            expires_at_ms: 0,
+            payload: Vec::new(),
+        });
+        assert_eq!(fetched.status, BlobStatus::Data);
+        assert_eq!(fetched.payload, ciphertext);
+        assert!(expires_at_ms > now_ms);
     }
 
     #[tokio::test]
@@ -404,6 +684,161 @@ mod tests {
         assert!(address.iter().any(|protocol| {
             matches!(protocol, libp2p::multiaddr::Protocol::Tcp(port) if port != 0)
         }));
+    }
+
+    #[tokio::test]
+    async fn relay_peer_serves_persisted_encrypted_blob_chunks() {
+        use crate::transport::{LocalTransport, TransportEvent};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let relay_key = Keypair::generate_ed25519();
+        let relay_peer = relay_key.public().to_peer_id();
+        let mut server = RelayServer::new(relay_key, RelayServerLimits::default()).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        server
+            .enable_blob_store(directory.path(), 1024 * 1024, Duration::from_secs(60 * 60))
+            .unwrap();
+        server
+            .listen(
+                TransportKind::Tcp,
+                SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), 0),
+            )
+            .unwrap();
+        let listener_address = tokio::time::timeout(Duration::from_secs(5), server.next_event())
+            .await
+            .unwrap()
+            .unwrap()
+            .with(libp2p::multiaddr::Protocol::P2p(relay_peer));
+        let relay_task = tokio::spawn(server.run());
+
+        let mut client = LocalTransport::new(Keypair::generate_ed25519()).unwrap();
+        client.set_address_policy(AddressPolicy::RelayOnly).unwrap();
+        let endpoint = parse_relay_endpoint(&listener_address).unwrap();
+        client.reserve_relay(&listener_address).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if matches!(
+                    client.next_event().await.unwrap(),
+                    TransportEvent::RelayReserved { relay_peer_id, .. } if relay_peer_id == relay_peer
+                ) {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        let now = SystemTime::now();
+        let expires_at_ms = now
+            .checked_add(Duration::from_secs(300))
+            .unwrap()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let ciphertext = vec![0xb7; 16_384];
+        client
+            .request_blob(
+                &endpoint,
+                BlobRequest {
+                    operation: BlobOperation::Store,
+                    request_id: asl_types::ids::Id128([1; 16]),
+                    blob_id: [2; 32],
+                    chunk_index: 7,
+                    expires_at_ms,
+                    payload: ciphertext.clone(),
+                },
+            )
+            .unwrap();
+        let stored = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let TransportEvent::BlobResponse { response, .. } =
+                    client.next_event().await.unwrap()
+                {
+                    break response;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(stored.status, BlobStatus::Stored);
+
+        client
+            .request_blob(
+                &endpoint,
+                BlobRequest {
+                    operation: BlobOperation::Fetch,
+                    request_id: asl_types::ids::Id128([3; 16]),
+                    blob_id: [2; 32],
+                    chunk_index: 7,
+                    expires_at_ms: 0,
+                    payload: Vec::new(),
+                },
+            )
+            .unwrap();
+        let fetched = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let TransportEvent::BlobResponse { response, .. } =
+                    client.next_event().await.unwrap()
+                {
+                    break response;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(fetched.status, BlobStatus::Data);
+        assert_eq!(fetched.payload, ciphertext);
+
+        relay_task.abort();
+    }
+
+    #[tokio::test]
+    async fn idle_blob_store_reclaims_expired_chunks_without_client_traffic() {
+        let key = Keypair::generate_ed25519();
+        let mut server = RelayServer::new(key, RelayServerLimits::default()).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        server
+            .enable_blob_store(directory.path(), 1024, Duration::from_millis(50))
+            .unwrap();
+        let blob_id = [0xa5; 32];
+        let expires_at_ms = std::time::SystemTime::now()
+            .checked_add(Duration::from_secs(60))
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let response = server.handle_blob_request(BlobRequest {
+            operation: BlobOperation::Store,
+            request_id: asl_types::ids::Id128([5; 16]),
+            blob_id,
+            chunk_index: 0,
+            expires_at_ms,
+            payload: b"ciphertext".to_vec(),
+        });
+        assert_eq!(response.status, BlobStatus::Stored);
+
+        server
+            .listen(
+                TransportKind::Tcp,
+                SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), 0),
+            )
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), server.next_event())
+            .await
+            .unwrap()
+            .unwrap();
+        let relay_task = tokio::spawn(server.run());
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let blob_directory = directory.path().join("a5".repeat(32));
+        let remaining = std::fs::read_dir(blob_directory)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+            .count();
+        assert_eq!(remaining, 0);
+        relay_task.abort();
     }
 
     #[test]

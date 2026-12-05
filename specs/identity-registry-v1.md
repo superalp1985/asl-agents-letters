@@ -1,19 +1,22 @@
 # ASL Identity Registry v1
 
-Status: the immutable Solidity registry and fixed local Foundry test toolchain
-are implemented. It has not been deployed; the deployment-specific address and
+Status: the default 1.0 identity path is TOFU with a root-signed device
+directory and a durable local binding. The immutable Solidity registry and
+fixed local Foundry test toolchain are implemented as an optional chain-anchor
+profile. The registry has not been deployed; its deployment-specific address,
 runtime code hash and independent contract audit are not complete. The local
 Helios consensus and Alloy storage-proof adapters, bounded HTTP acquisition,
 and durable checkpoint/cache recovery are implemented. An explicit local
 checkpoint-renewal API preserves identity observations; its authorization UI,
-live provider compatibility and runtime integration remain
-incomplete. This specification does not claim blockchain
-identity proves a person, a unique operator, or a benign Agent.
+live provider compatibility and runtime integration remain incomplete. This
+specification does not claim blockchain identity proves a person, a unique
+operator, or a benign Agent.
 
 ## Network and Contract
 
-- Anchor on Ethereum Mainnet in the 1.0 production profile. Use an existing
-  public chain; ASL will not operate a private or permissioned chain.
+- Use TOFU local admission by default. A user or operator may explicitly enable
+  the optional chain-anchor profile on an existing public chain; ASL will not
+  operate a private or permissioned chain.
 - Deploy one small, immutable registry contract with no owner, upgrade key,
   profile fields, or arbitrary call facility.
 - Keep a versioned `IdentityRegistry` interface in the Rust code so another

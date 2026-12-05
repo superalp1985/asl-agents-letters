@@ -13,7 +13,7 @@ public_key="$3"
 domain="$4"
 hash_file="${5:-}"
 trusted_key_hash="${6:-}"
-if [[ ! "$domain" =~ ^[A-Z0-9._-]{1,64}$ ]]; then
+if [[ ! "$domain" =~ ^[A-Za-z0-9._-]{1,64}$ ]]; then
   printf 'The release signature domain is invalid.\n' >&2
   exit 2
 fi
@@ -90,16 +90,62 @@ temporary="$(mktemp -d)"
 trap 'rm -rf "$temporary"' EXIT
 printf '%s\0' "$domain" > "$temporary/message.bin"
 if [[ "$domain" == "ASL-LINUX-CLIENT-RELEASE-v1" ]]; then
+  command -v python3 >/dev/null 2>&1 \
+    || { printf 'Python 3 is required for Linux client manifest verification.\n' >&2; exit 1; }
   manifest="${artifact}.manifest.json"
+  if [[ ! -e "$manifest" ]]; then
+    manifest="$(dirname "$signature")/$(basename "$artifact").manifest.json"
+  fi
   [[ -f "$manifest" && ! -L "$manifest" ]] \
     || { printf 'Missing or unsafe client release manifest: %s\n' "$manifest" >&2; exit 1; }
-  repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-  PYTHONPATH="$repo${PYTHONPATH:+:$PYTHONPATH}" python3 -c '
+  python3 - "$artifact" "$manifest" <<'PY'
+import hashlib
+import json
 from pathlib import Path
+import re
 import sys
-from release_tools.client_artifact import verify_manifest_file
-verify_manifest_file(Path(sys.argv[1]), Path(sys.argv[2]))
-' "$artifact" "$manifest"
+
+artifact = Path(sys.argv[1])
+manifest = Path(sys.argv[2])
+try:
+    encoded = manifest.read_bytes()
+    document = json.loads(encoded)
+except (OSError, UnicodeError, json.JSONDecodeError) as error:
+    raise SystemExit("client artifact manifest is unreadable") from error
+
+def canonical(value):
+    return (
+        json.dumps(value, ensure_ascii=True, separators=(",", ":"), sort_keys=True).encode("ascii")
+        + b"\n"
+    )
+
+if not isinstance(document, dict) or canonical(document) != encoded:
+    raise SystemExit("client artifact manifest is not canonical")
+filename = artifact.name
+if re.fullmatch(r"asl-client-linux-x86_64-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz", filename):
+    platform = "linux-x86_64-tar-gz"
+elif re.fullmatch(r"asl-client_[0-9]+\.[0-9]+\.[0-9]+_amd64\.deb", filename):
+    platform = "linux-x86_64-deb"
+else:
+    raise SystemExit("unsupported Linux client artifact filename")
+version = re.search(r"([0-9]+\.[0-9]+\.[0-9]+)", filename)
+if version is None:
+    raise SystemExit("client artifact version is missing")
+digest = hashlib.sha256()
+with artifact.open("rb") as source:
+    while block := source.read(1024 * 1024):
+        digest.update(block)
+expected = {
+    "filename": filename,
+    "format_version": 1,
+    "platform": platform,
+    "sha256": digest.hexdigest(),
+    "size": artifact.stat().st_size,
+    "version": version.group(1),
+}
+if document != expected:
+    raise SystemExit("client artifact does not match its signed manifest")
+PY
   cat -- "$manifest" >> "$temporary/message.bin"
 else
   cat -- "$artifact" >> "$temporary/message.bin"

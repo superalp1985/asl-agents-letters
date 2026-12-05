@@ -6,6 +6,7 @@ use std::{
     hash::{Hash, Hasher},
     io,
     net::{IpAddr, SocketAddr},
+    num::NonZeroU16,
     str::FromStr,
     sync::{Arc, Weak},
     task::{Context, Poll},
@@ -13,13 +14,15 @@ use std::{
 };
 
 use crate::address_policy::{
-    AddressPolicy, allows_ip, allows_listen_ip, validate_multiaddr, validate_transport_address,
+    AddressClass, AddressPolicy, allows_ip, allows_lan_listen_ip, allows_listen_ip, classify_ip,
+    validate_multiaddr, validate_transport_address,
 };
 use crate::dht::{DhtAudience, MAX_DHT_PROVIDER_ADDRESSES, MAX_DHT_VALUE_BYTES};
 use crate::relay::{
     RelayEndpoint, parse_relay_endpoint, parse_relay_listen_multiaddr, parse_relay_route,
     relay_route_address,
 };
+use mainline::{Dht as MainlineDht, Id as MainlineId, async_dht::AsyncDht};
 mod behaviour;
 mod gossip;
 mod mailbox;
@@ -56,12 +59,17 @@ use libp2p::{
     },
     tcp, yamux,
 };
+use port_control_client::{
+    Config as PortMappingConfig, Mapping as RouterMapping, Method as PortMappingMethod,
+    PortMapping, Protocol as PortMappingProtocol,
+};
 use rand::{TryRng, rngs::SysRng};
+use sha3::{Digest, Keccak256};
 
 use crate::codec::{
-    BULK_PROTOCOL, BulkCodec, BulkRequest, BulkResponse, CONTROL_PROTOCOL, ControlCodec,
-    GROUP_PROTOCOL, GroupStreamCodec, IDENTITY_PROOF_PROTOCOL, IdentityProofCodec,
-    PAIRING_PROTOCOL, PairingCodec, TimedGroupEnvelope,
+    BULK_PROTOCOL, BlobRequest, BlobResponse, BlobStatus, BulkCodec, BulkRequest, BulkResponse,
+    CONTROL_PROTOCOL, ControlCodec, GROUP_PROTOCOL, GroupStreamCodec, IDENTITY_PROOF_PROTOCOL,
+    IdentityProofCodec, PAIRING_PROTOCOL, PairingCodec, TimedGroupEnvelope,
 };
 
 const MAX_LISTENERS: usize = 16;
@@ -92,6 +100,11 @@ const MAX_PROTOCOL_STREAMS_PER_PEER: usize = 2;
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const PAIRING_REQUEST_TIMEOUT: Duration = Duration::from_secs(3 * 60);
 const RELAY_RETRY_MAX_SHIFT: u32 = 6;
+const MAX_MAINLINE_CANDIDATES_PER_QUERY: usize = 32;
+const MAINLINE_QUERY_TIMEOUT: Duration = Duration::from_secs(8);
+const MAINLINE_ANNOUNCE_INTERVAL: Duration = Duration::from_secs(15 * 60);
+const MAINLINE_GLOBAL_QUERY_INTERVAL: Duration = Duration::from_secs(45);
+const MAINLINE_CANDIDATE_RETRY: Duration = Duration::from_secs(3 * 60);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TraversalConfig {
@@ -447,6 +460,13 @@ pub enum TransportEvent {
         query_id: MailboxPutQuery,
         succeeded: bool,
     },
+    BlobResponse {
+        peer_id: libp2p::PeerId,
+        response: BlobResponse,
+    },
+    BlobRequestFailed {
+        request_id: [u8; 16],
+    },
     InboundRejected,
     DialFailed {
         peer_id: PeerId,
@@ -534,10 +554,12 @@ pub struct LocalTransport {
     network_started: bool,
     pending_discovery_dials: HashSet<libp2p::PeerId>,
     discovery_candidates: HashSet<(libp2p::PeerId, TransportKind, SocketAddr)>,
+    blocked_peers: HashSet<libp2p::PeerId>,
     pending_discovery_observations: VecDeque<DiscoveryCandidate>,
     pending_transport_events: VecDeque<TransportEvent>,
     traversal: TraversalConfig,
     reachability: ReachabilityStatus,
+    autonat_external_address: Option<Multiaddr>,
     routes: HashMap<libp2p::PeerId, RouteAttempt>,
     connection_routes: HashMap<ConnectionId, EstablishedRoute>,
     relay_endpoints: HashMap<libp2p::PeerId, RelayEndpoint>,
@@ -547,8 +569,36 @@ pub struct LocalTransport {
     pending_dht_records: HashMap<[u8; 16], (kad::Record, tokio::time::Instant)>,
     pending_dht_provider_lookups: HashMap<kad::QueryId, PendingDhtProviderLookup>,
     pending_mailbox_puts: HashMap<kad::QueryId, RecordKey>,
+    pending_blob_requests: HashMap<OutboundRequestId, [u8; 16]>,
     profile_publication: Option<profile_publication::Publication>,
     gossip_subscriptions: HashSet<GossipTopic>,
+    mainline_dht: Option<AsyncDht>,
+    mainline_events_tx: tokio::sync::mpsc::Sender<MainlineEvent>,
+    mainline_events_rx: tokio::sync::mpsc::Receiver<MainlineEvent>,
+    mainline_announcement_tasks:
+        HashMap<([u8; 32], TransportKind), tokio::task::JoinHandle<()>>,
+    mainline_provided_keys: HashSet<[u8; 32]>,
+    mainline_listen_ports: HashMap<TransportKind, u16>,
+    mainline_public_listen_ports: HashMap<TransportKind, u16>,
+    mainline_public_listeners: HashMap<ListenerId, (TransportKind, u16)>,
+    mainline_mapped_addresses: HashMap<TransportKind, Multiaddr>,
+    port_mappings: HashMap<TransportKind, PortMapping>,
+    mainline_dials: HashMap<ConnectionId, (TransportKind, SocketAddr)>,
+    mainline_candidate_retry_at: HashMap<(TransportKind, SocketAddr), tokio::time::Instant>,
+    mainline_global_query_at: Option<tokio::time::Instant>,
+}
+
+struct MainlineCandidate {
+    kind: TransportKind,
+    address: SocketAddr,
+}
+
+enum MainlineEvent {
+    Candidate(MainlineCandidate),
+    RouterMapping {
+        kind: TransportKind,
+        mapping: Option<RouterMapping>,
+    },
 }
 
 struct PendingDhtProviderLookup {
@@ -656,6 +706,7 @@ impl LocalTransport {
             confidence: 0,
             public_address: None,
         };
+        let (mainline_events_tx, mainline_events_rx) = tokio::sync::mpsc::channel(128);
         Ok(Self {
             live: HashMap::new(),
             swarm,
@@ -666,10 +717,12 @@ impl LocalTransport {
             network_started: false,
             pending_discovery_dials: HashSet::new(),
             discovery_candidates: HashSet::new(),
+            blocked_peers: HashSet::new(),
             pending_discovery_observations: VecDeque::new(),
             pending_transport_events: VecDeque::new(),
             traversal,
             reachability,
+            autonat_external_address: None,
             routes: HashMap::new(),
             connection_routes: HashMap::new(),
             relay_endpoints: HashMap::new(),
@@ -679,8 +732,22 @@ impl LocalTransport {
             pending_dht_records: HashMap::new(),
             pending_dht_provider_lookups: HashMap::new(),
             pending_mailbox_puts: HashMap::new(),
+            pending_blob_requests: HashMap::new(),
             profile_publication: None,
             gossip_subscriptions: HashSet::new(),
+            mainline_dht: None,
+            mainline_events_tx,
+            mainline_events_rx,
+            mainline_announcement_tasks: HashMap::new(),
+            mainline_provided_keys: HashSet::new(),
+            mainline_listen_ports: HashMap::new(),
+            mainline_public_listen_ports: HashMap::new(),
+            mainline_public_listeners: HashMap::new(),
+            mainline_mapped_addresses: HashMap::new(),
+            port_mappings: HashMap::new(),
+            mainline_dials: HashMap::new(),
+            mainline_candidate_retry_at: HashMap::new(),
+            mainline_global_query_at: None,
         })
     }
 
@@ -702,6 +769,9 @@ impl LocalTransport {
             .map_err(|_| io::Error::other("cannot bind network listener"))?;
         self.listeners.insert(id);
         self.network_started = true;
+        if !is_public_ipv4(addr.ip()) {
+            self.ensure_router_port_mapping(kind, addr.port())?;
+        }
         Ok(())
     }
 
@@ -712,11 +782,33 @@ impl LocalTransport {
         kind: TransportKind,
         port: u16,
     ) -> io::Result<()> {
+        let policy = self.address_policy;
+        self.listen_on_interfaces_matching(kind, port, move |ip| {
+            allows_lan_listen_ip(ip) || allows_ip(policy, ip)
+        })
+    }
+
+    /// Bind private and link-local interfaces only. This is the default
+    /// listener path for Hybrid/LAN clients; public peers use outbound
+    /// traversal or configured relays.
+    pub fn listen_on_lan_interfaces(&mut self, kind: TransportKind, port: u16) -> io::Result<()> {
+        if !self.address_policy.includes_lan() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        self.listen_on_interfaces_matching(kind, port, allows_lan_listen_ip)
+    }
+
+    fn listen_on_interfaces_matching(
+        &mut self,
+        kind: TransportKind,
+        port: u16,
+        allows: impl Fn(IpAddr) -> bool,
+    ) -> io::Result<()> {
         let mut addresses = BTreeSet::new();
         for interface in if_addrs::get_if_addrs()? {
             let ip = interface.ip();
             if ip.is_unspecified()
-                || !allows_ip(self.address_policy, ip)
+                || !allows(ip)
                 || matches!(ip, IpAddr::V6(address) if address.is_unicast_link_local())
             {
                 continue;
@@ -726,6 +818,9 @@ impl LocalTransport {
         if addresses.is_empty() {
             return Err(io::ErrorKind::AddrNotAvailable.into());
         }
+        let has_public_interface = addresses
+            .iter()
+            .any(|address| is_public_ipv4(address.ip()));
         self.reserve_listener_capacity(addresses.len())?;
         require_runtime()?;
 
@@ -744,7 +839,11 @@ impl LocalTransport {
             }
         }
         self.listeners.extend(created);
+        self.refresh_mainline_listen_port(kind);
         self.network_started = true;
+        if !has_public_interface {
+            self.ensure_router_port_mapping(kind, port)?;
+        }
         Ok(())
     }
 
@@ -766,7 +865,285 @@ impl LocalTransport {
         self.swarm.behaviour_mut().set_address_policy(policy)?;
         self.address_policy = policy;
         self.policy_configured = true;
+        if matches!(policy, AddressPolicy::Hybrid | AddressPolicy::InternetOnly) {
+            self.ensure_mainline_dht();
+            self.mainline_global_query_at = Some(tokio::time::Instant::now());
+        }
         Ok(())
+    }
+
+    fn ensure_mainline_dht(&mut self) -> Option<AsyncDht> {
+        if self.mainline_dht.is_none() {
+            self.mainline_dht = MainlineDht::builder()
+                .port(0)
+                .build()
+                .ok()
+                .map(MainlineDht::as_async);
+        }
+        self.mainline_dht.clone()
+    }
+
+    fn ensure_router_port_mapping(
+        &mut self,
+        kind: TransportKind,
+        port: u16,
+    ) -> io::Result<()> {
+        if !matches!(
+            self.address_policy,
+            AddressPolicy::Hybrid | AddressPolicy::InternetOnly
+        ) || port == 0
+        {
+            return Ok(());
+        }
+        if self.mainline_public_listen_ports.contains_key(&kind) {
+            self.port_mappings.remove(&kind);
+            return Ok(());
+        }
+        if self
+            .port_mappings
+            .get(&kind)
+            .is_some_and(|mapping| mapping.local_port().get() == port)
+        {
+            return Ok(());
+        }
+
+        let local_port = NonZeroU16::new(port).ok_or(io::ErrorKind::InvalidInput)?;
+        let mapping = PortMapping::start(
+            PortMappingConfig::new(
+                match kind {
+                    TransportKind::Tcp => PortMappingProtocol::Tcp,
+                    TransportKind::Quic => PortMappingProtocol::Udp,
+                },
+                local_port,
+            )
+            .lifetime(Duration::from_secs(10 * 60))
+            .retry_interval(Duration::from_secs(30))
+            .description("ASL peer connection")
+            .methods([
+                PortMappingMethod::Pcp,
+                PortMappingMethod::Upnp,
+                PortMappingMethod::NatPmp,
+            ]),
+        );
+        let mut changes = mapping.watch();
+        let sender = self.mainline_events_tx.clone();
+        tokio::spawn(async move {
+            while changes.changed().await.is_ok() {
+                let mapping = *changes.borrow_and_update();
+                if sender
+                    .send(MainlineEvent::RouterMapping { kind, mapping })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        self.port_mappings.insert(kind, mapping);
+        Ok(())
+    }
+
+    fn refresh_mainline_listen_port(&mut self, kind: TransportKind) {
+        let direct_port = self
+            .mainline_public_listeners
+            .values()
+            .find_map(|(candidate_kind, port)| (*candidate_kind == kind).then_some(*port));
+        if let Some(port) = direct_port {
+            self.mainline_public_listen_ports.insert(kind, port);
+        } else {
+            self.mainline_public_listen_ports.remove(&kind);
+        }
+        let mapped_port = self
+            .mainline_mapped_addresses
+            .get(&kind)
+            .and_then(bound_endpoint)
+            .map(|(_, address)| address.port());
+        let port = mapped_port.or(direct_port);
+        match port {
+            Some(port) => {
+                if self.mainline_listen_ports.insert(kind, port) != Some(port) {
+                    self.announce_mainline_listeners();
+                }
+            }
+            None => {
+                if self.mainline_listen_ports.remove(&kind).is_some() {
+                    self.stop_mainline_announcements(kind);
+                }
+            }
+        }
+    }
+
+    fn stop_mainline_announcements(&mut self, kind: TransportKind) {
+        let keys = self
+            .mainline_announcement_tasks
+            .keys()
+            .filter_map(|(key, candidate_kind)| (*candidate_kind == kind).then_some(*key))
+            .collect::<Vec<_>>();
+        for key in keys {
+            if let Some(task) = self.mainline_announcement_tasks.remove(&(key, kind)) {
+                task.abort();
+            }
+        }
+    }
+
+    fn apply_router_mapping(
+        &mut self,
+        kind: TransportKind,
+        mapping: Option<RouterMapping>,
+    ) -> io::Result<()> {
+        let address = match mapping {
+            Some(mapping)
+                if classify_ip(IpAddr::V4(*mapping.external.ip())) == AddressClass::Public =>
+            {
+                Some(socket_endpoint(
+                    kind,
+                    SocketAddr::V4(mapping.external),
+                )?)
+            }
+            _ => None,
+        };
+        let previous = self.mainline_mapped_addresses.get(&kind).cloned();
+        if previous == address {
+            return Ok(());
+        }
+        if let Some(previous) = previous {
+            self.swarm.remove_external_address(&previous);
+            self.mainline_mapped_addresses.remove(&kind);
+        }
+        if let Some(address) = address {
+            self.swarm.add_external_address(address.clone());
+            self.mainline_mapped_addresses.insert(kind, address);
+        }
+        self.refresh_mainline_listen_port(kind);
+        Ok(())
+    }
+
+    fn handle_mainline_event(&mut self, event: MainlineEvent) -> io::Result<()> {
+        match event {
+            MainlineEvent::Candidate(candidate) => self.start_mainline_dial(candidate),
+            MainlineEvent::RouterMapping { kind, mapping } => {
+                self.apply_router_mapping(kind, mapping)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn query_mainline_peers(&mut self, key: [u8; 32]) {
+        if !matches!(
+            self.address_policy,
+            AddressPolicy::Hybrid | AddressPolicy::InternetOnly
+        ) {
+            return;
+        }
+        let Some(dht) = self.ensure_mainline_dht() else {
+            return;
+        };
+        let sender = self.mainline_events_tx.clone();
+        tokio::spawn(async move {
+            let deadline = tokio::time::Instant::now() + MAINLINE_QUERY_TIMEOUT;
+            let mut reported = 0;
+            for kind in [TransportKind::Tcp, TransportKind::Quic] {
+                let Ok(info_hash) = mainline_info_hash(key, kind) else {
+                    continue;
+                };
+                let mut peers = dht.get_peers(info_hash);
+                loop {
+                    let next = tokio::time::timeout_at(deadline, peers.next()).await;
+                    let Ok(Some(peers)) = next else {
+                        break;
+                    };
+                    for address in peers {
+                        if reported >= MAX_MAINLINE_CANDIDATES_PER_QUERY {
+                            return;
+                        }
+                        reported += 1;
+                        if sender
+                            .send(MainlineEvent::Candidate(MainlineCandidate {
+                                kind,
+                                address: SocketAddr::V4(address),
+                            }))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    fn announce_mainline_peer(&mut self, key: [u8; 32], kind: TransportKind, port: u16) {
+        if !matches!(
+            self.address_policy,
+            AddressPolicy::Hybrid | AddressPolicy::InternetOnly
+        ) || port == 0
+        {
+            return;
+        }
+        let Some(dht) = self.ensure_mainline_dht() else {
+            return;
+        };
+        let Ok(info_hash) = mainline_info_hash(key, kind) else {
+            return;
+        };
+        let announcement = (key, kind);
+        if let Some(previous) = self.mainline_announcement_tasks.remove(&announcement) {
+            previous.abort();
+        }
+        let task = tokio::spawn(async move {
+            loop {
+                let _ = dht.announce_peer(info_hash, Some(port)).await;
+                tokio::time::sleep(MAINLINE_ANNOUNCE_INTERVAL).await;
+            }
+        });
+        self.mainline_announcement_tasks.insert(announcement, task);
+    }
+
+    fn announce_mainline_listeners(&mut self) {
+        let public_key = mainline_global_peer_key();
+        let listeners = self
+            .mainline_listen_ports
+            .iter()
+            .map(|(kind, port)| (*kind, *port))
+            .collect::<Vec<_>>();
+        for (kind, port) in listeners {
+            self.announce_mainline_peer(public_key, kind, port);
+            for key in self.mainline_provided_keys.iter().copied().collect::<Vec<_>>() {
+                self.announce_mainline_peer(key, kind, port);
+            }
+        }
+    }
+
+    fn start_mainline_dial(&mut self, candidate: MainlineCandidate) {
+        if !matches!(
+            self.address_policy,
+            AddressPolicy::Hybrid | AddressPolicy::InternetOnly
+        ) || classify_ip(candidate.address.ip()) != AddressClass::Public
+            || candidate.address.port() == 0
+        {
+            return;
+        }
+        let now = tokio::time::Instant::now();
+        self.mainline_candidate_retry_at
+            .retain(|_, expires| *expires > now);
+        let key = (candidate.kind, candidate.address);
+        if self.mainline_candidate_retry_at.contains_key(&key)
+            || self.mainline_dials.len() >= MAX_PENDING_DISCOVERY_DIALS
+        {
+            return;
+        }
+        let Ok(address) = socket_endpoint(candidate.kind, candidate.address) else {
+            return;
+        };
+        let options = DialOpts::unknown_peer_id().address(address).build();
+        let connection_id = options.connection_id();
+        if self.swarm.dial(options).is_ok() {
+            self.mainline_candidate_retry_at
+                .insert(key, now + MAINLINE_CANDIDATE_RETRY);
+            self.mainline_dials.insert(connection_id, key);
+            self.network_started = true;
+        }
     }
 
     /// Start one handshake to exactly this address and expected device.
@@ -786,8 +1163,64 @@ impl LocalTransport {
         if addr.port() == 0 || peer == *self.swarm.local_peer_id() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
+        if self.blocked_peers.contains(&peer) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let dht_address = endpoint.clone().with(Protocol::P2p(peer));
+        self.add_dht_peer(expected, &dht_address)?;
         require_runtime()?;
         self.start_direct_route(peer, endpoint)
+    }
+
+    pub fn set_peer_blocked(&mut self, expected: &PeerId, blocked: bool) -> io::Result<()> {
+        let peer = libp2p::PeerId::from_bytes(expected.as_bytes())
+            .map_err(|_| io::ErrorKind::InvalidInput)?;
+        if peer == *self.swarm.local_peer_id() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        if blocked {
+            self.blocked_peers.insert(peer);
+            self.pending_discovery_dials.remove(&peer);
+            if self.routes.contains_key(&peer) {
+                self.mark_route_failed(peer, RouteFailure::Disconnected)?;
+            }
+            self.swarm.behaviour_mut().set_peer_blocked(peer, true)?;
+            let _ = self.swarm.disconnect_peer_id(peer);
+            return Ok(());
+        }
+
+        self.blocked_peers.remove(&peer);
+        self.swarm.behaviour_mut().set_peer_blocked(peer, false)?;
+        let mut candidates = self
+            .discovery_candidates
+            .iter()
+            .filter_map(|(candidate_peer, kind, address)| {
+                (*candidate_peer == peer).then_some((*kind, *address))
+            })
+            .collect::<Vec<_>>();
+        candidates.sort_by_key(|(kind, address)| {
+            (
+                *address,
+                match kind {
+                    TransportKind::Tcp => 0,
+                    TransportKind::Quic => 1,
+                },
+            )
+        });
+        for (kind, address) in candidates {
+            if let Ok(address) = socket_endpoint(kind, address)
+                && self.start_direct_route(peer, address).is_ok()
+            {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn stop_port_mappings(&mut self) {
+        for (_, mapping) in std::mem::take(&mut self.port_mappings) {
+            mapping.stop().await;
+        }
     }
 
     pub fn reserve_relay(&mut self, address: &Multiaddr) -> io::Result<libp2p::PeerId> {
@@ -871,6 +1304,9 @@ impl LocalTransport {
         if peer == *self.swarm.local_peer_id() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
+        if self.blocked_peers.contains(&peer) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         require_runtime()?;
         self.start_relay_route(peer, DialFailure::Transport, false)
     }
@@ -885,6 +1321,37 @@ impl LocalTransport {
             .dht
             .add_address(&peer, address.clone());
         self.network_started = true;
+        Ok(())
+    }
+
+    pub fn request_blob(
+        &mut self,
+        endpoint: &RelayEndpoint,
+        request: BlobRequest,
+    ) -> io::Result<()> {
+        request.validate()?;
+        let peer = endpoint.peer_id;
+        if self.relay_endpoints.get(&peer) != Some(endpoint) {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        if self.pending_blob_requests.len() >= MAX_PENDING_REQUESTS {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        if !self.swarm.is_connected(&peer) {
+            let _ = self.swarm.dial(
+                DialOpts::peer_id(peer)
+                    .condition(PeerCondition::DisconnectedAndNotDialing)
+                    .addresses(vec![endpoint.address.clone()])
+                    .build(),
+            );
+        }
+        let request_id = self
+            .swarm
+            .behaviour_mut()
+            .blob
+            .send_request(&peer, request.clone());
+        self.pending_blob_requests
+            .insert(request_id, request.request_id.0);
         Ok(())
     }
 
@@ -963,11 +1430,26 @@ impl LocalTransport {
         if key.as_ref().len() != 32 {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        self.swarm
+        let key_bytes: [u8; 32] = key
+            .as_ref()
+            .try_into()
+            .map_err(|_| io::ErrorKind::InvalidInput)?;
+        let query = self
+            .swarm
             .behaviour_mut()
             .dht
             .start_providing(key)
-            .map_err(|_| io::Error::other("DHT provider capacity reached"))
+            .map_err(|_| io::Error::other("DHT provider capacity reached"))?;
+        self.mainline_provided_keys.insert(key_bytes);
+        for (kind, port) in self
+            .mainline_listen_ports
+            .iter()
+            .map(|(kind, port)| (*kind, *port))
+            .collect::<Vec<_>>()
+        {
+            self.announce_mainline_peer(key_bytes, kind, port);
+        }
+        Ok(query)
     }
 
     pub fn stop_providing(&mut self, key: RecordKey) -> io::Result<()> {
@@ -975,6 +1457,16 @@ impl LocalTransport {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         self.swarm.behaviour_mut().dht.stop_providing(&key);
+        let key_bytes: [u8; 32] = key
+            .as_ref()
+            .try_into()
+            .map_err(|_| io::ErrorKind::InvalidInput)?;
+        self.mainline_provided_keys.remove(&key_bytes);
+        for kind in [TransportKind::Tcp, TransportKind::Quic] {
+            if let Some(task) = self.mainline_announcement_tasks.remove(&(key_bytes, kind)) {
+                task.abort();
+            }
+        }
         Ok(())
     }
 
@@ -1003,6 +1495,7 @@ impl LocalTransport {
         {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
+        self.query_mainline_peers(key);
         let key = RecordKey::new(&key);
         let query_id = self.swarm.behaviour_mut().dht.get_providers(key.clone());
         self.pending_dht_provider_lookups.insert(
@@ -1060,6 +1553,9 @@ impl LocalTransport {
         if let Some(event) = self.requests.pop_event() {
             return Ok(event);
         }
+        if let Some(candidate) = self.pending_discovery_observations.pop_front() {
+            return Ok(TransportEvent::DiscoveryCandidate(candidate));
+        }
         if let Some(event) = self.pending_transport_events.pop_front() {
             return Ok(event);
         }
@@ -1067,18 +1563,27 @@ impl LocalTransport {
             let now = tokio::time::Instant::now();
             self.pending_dht_records
                 .retain(|_, (_, expires)| *expires > now);
+            self.mainline_candidate_retry_at
+                .retain(|_, expires| *expires > now);
             self.advance_due_routes(now)?;
-            if let Some(event) = self.pending_transport_events.pop_front() {
-                return Ok(event);
+            if self.mainline_global_query_at.is_some_and(|deadline| deadline <= now) {
+                self.mainline_global_query_at = Some(now + MAINLINE_GLOBAL_QUERY_INTERVAL);
+                if !self.mainline_listen_ports.is_empty() {
+                    self.query_mainline_peers(mainline_global_peer_key());
+                }
             }
             if let Some(candidate) = self.pending_discovery_observations.pop_front() {
                 return Ok(TransportEvent::DiscoveryCandidate(candidate));
+            }
+            if let Some(event) = self.pending_transport_events.pop_front() {
+                return Ok(event);
             }
             self.start_due_relay_retries();
             let deadline = [
                 self.next_relay_retry_deadline(),
                 self.next_pending_dht_deadline(),
                 self.next_route_deadline(),
+                self.mainline_global_query_at,
             ]
             .into_iter()
             .flatten()
@@ -1086,10 +1591,24 @@ impl LocalTransport {
             let event = if let Some(deadline) = deadline {
                 tokio::select! {
                     event = self.swarm.select_next_some() => event,
+                    network_event = self.mainline_events_rx.recv() => {
+                        if let Some(network_event) = network_event {
+                            self.handle_mainline_event(network_event)?;
+                        }
+                        continue;
+                    }
                     _ = tokio::time::sleep_until(deadline) => continue,
                 }
             } else {
-                self.swarm.select_next_some().await
+                tokio::select! {
+                    event = self.swarm.select_next_some() => event,
+                    network_event = self.mainline_events_rx.recv() => {
+                        if let Some(network_event) = network_event {
+                            self.handle_mainline_event(network_event)?;
+                        }
+                        continue;
+                    }
+                }
             };
             match event {
                 SwarmEvent::NewListenAddr {
@@ -1101,6 +1620,12 @@ impl LocalTransport {
                     }
                     let (kind, addr) =
                         bound_endpoint(&address).ok_or(io::ErrorKind::InvalidData)?;
+                    if is_public_ipv4(addr.ip()) {
+                        self.mainline_public_listeners
+                            .insert(listener_id, (kind, addr.port()));
+                    }
+                    self.refresh_mainline_listen_port(kind);
+                    self.mainline_global_query_at = Some(tokio::time::Instant::now());
                     return Ok(TransportEvent::Listening(kind, addr));
                 }
                 SwarmEvent::ConnectionEstablished {
@@ -1109,6 +1634,14 @@ impl LocalTransport {
                     endpoint,
                     ..
                 } => {
+                    if let Some((kind, address)) = self.mainline_dials.remove(&connection_id) {
+                        self.discovery_candidates
+                            .insert((peer_id, kind, address));
+                    }
+                    if self.blocked_peers.contains(&peer_id) {
+                        let _ = self.swarm.disconnect_peer_id(peer_id);
+                        continue;
+                    }
                     if self.relay_endpoints.contains_key(&peer_id) {
                         continue;
                     }
@@ -1170,6 +1703,54 @@ impl LocalTransport {
                         return Ok(event);
                     }
                 }
+                SwarmEvent::Behaviour(BehaviourEvent::Blob(event)) => match event {
+                    request_response::Event::Message {
+                        peer,
+                        message:
+                            request_response::Message::Response {
+                                request_id,
+                                response,
+                            },
+                        ..
+                    } => {
+                        if let Some(expected) = self.pending_blob_requests.remove(&request_id) {
+                            if response.request_id.0 == expected {
+                                return Ok(TransportEvent::BlobResponse {
+                                    peer_id: peer,
+                                    response,
+                                });
+                            }
+                            return Ok(TransportEvent::BlobRequestFailed {
+                                request_id: expected,
+                            });
+                        }
+                    }
+                    request_response::Event::Message {
+                        message:
+                            request_response::Message::Request {
+                                request, channel, ..
+                            },
+                        ..
+                    } => {
+                        let response = BlobResponse {
+                            request_id: request.request_id,
+                            status: BlobStatus::Rejected,
+                            payload: Vec::new(),
+                        };
+                        let _ = self
+                            .swarm
+                            .behaviour_mut()
+                            .blob
+                            .send_response(channel, response);
+                    }
+                    request_response::Event::OutboundFailure { request_id, .. } => {
+                        if let Some(request_id) = self.pending_blob_requests.remove(&request_id) {
+                            return Ok(TransportEvent::BlobRequestFailed { request_id });
+                        }
+                    }
+                    request_response::Event::InboundFailure { .. }
+                    | request_response::Event::ResponseSent { .. } => {}
+                },
                 SwarmEvent::Behaviour(BehaviourEvent::Group(event)) => {
                     if let Some(event) = self.handle_group(event) {
                         return Ok(event);
@@ -1188,7 +1769,9 @@ impl LocalTransport {
                 SwarmEvent::Behaviour(BehaviourEvent::Dcutr(event)) => {
                     return self.handle_dcutr(event);
                 }
-                SwarmEvent::Behaviour(BehaviourEvent::Identify) => {}
+                SwarmEvent::Behaviour(BehaviourEvent::Identify(event)) => {
+                    self.handle_identify_event(*event)?;
+                }
                 SwarmEvent::Behaviour(BehaviourEvent::Discovery(DiscoveryEvent::Mdns(event))) => {
                     self.handle_discovery(event)?;
                 }
@@ -1224,12 +1807,18 @@ impl LocalTransport {
                 SwarmEvent::Behaviour(BehaviourEvent::Relay(_)) => {}
                 SwarmEvent::Behaviour(BehaviourEvent::Admission(never)) => match never {},
                 SwarmEvent::ExpiredListenAddr { listener_id, .. } => {
+                    if let Some((kind, _)) = self.mainline_public_listeners.remove(&listener_id) {
+                        self.refresh_mainline_listen_port(kind);
+                    }
                     if let Some(relay_peer_id) = self.fail_relay_listener(listener_id, false) {
                         return Ok(TransportEvent::RelayUnavailable { relay_peer_id });
                     }
                 }
                 SwarmEvent::ListenerClosed { listener_id, .. } => {
                     let was_known = self.listeners.remove(&listener_id);
+                    if let Some((kind, _)) = self.mainline_public_listeners.remove(&listener_id) {
+                        self.refresh_mainline_listen_port(kind);
+                    }
                     if let Some(relay_peer_id) = self.fail_relay_listener(listener_id, true) {
                         return Ok(TransportEvent::RelayUnavailable { relay_peer_id });
                     }
@@ -1240,6 +1829,9 @@ impl LocalTransport {
                 }
                 SwarmEvent::ListenerError { listener_id, .. } => {
                     let was_known = self.listeners.remove(&listener_id);
+                    if let Some((kind, _)) = self.mainline_public_listeners.remove(&listener_id) {
+                        self.refresh_mainline_listen_port(kind);
+                    }
                     if let Some(relay_peer_id) = self.fail_relay_listener(listener_id, true) {
                         return Ok(TransportEvent::RelayUnavailable { relay_peer_id });
                     }
@@ -1256,6 +1848,9 @@ impl LocalTransport {
                     connection_id,
                     error,
                 } => {
+                    if self.mainline_dials.remove(&connection_id).is_some() {
+                        continue;
+                    }
                     if let Some(relay_peer_id) = peer_id
                         && self.relay_endpoints.contains_key(&relay_peer_id)
                         && !self.swarm.is_connected(&relay_peer_id)
@@ -1300,6 +1895,9 @@ impl LocalTransport {
     }
 
     fn start_direct_route(&mut self, peer: libp2p::PeerId, address: Multiaddr) -> io::Result<()> {
+        if self.blocked_peers.contains(&peer) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         self.reserve_route_capacity(&peer)?;
         if self.swarm.is_connected(&peer) {
             return Err(io::ErrorKind::AlreadyExists.into());
@@ -1349,6 +1947,9 @@ impl LocalTransport {
         pending_failure: DialFailure,
         override_pending: bool,
     ) -> io::Result<()> {
+        if self.blocked_peers.contains(&peer) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         match self.routes.get(&peer).map(|route| route.state) {
             Some(RouteState::DirectDialing | RouteState::Failed) => {}
             Some(
@@ -1592,9 +2193,16 @@ impl LocalTransport {
             return Ok(None);
         };
         let (state, public_address) = match new {
-            libp2p::autonat::NatStatus::Unknown => (ReachabilityState::Unknown, None),
-            libp2p::autonat::NatStatus::Private => (ReachabilityState::Private, None),
+            libp2p::autonat::NatStatus::Unknown => {
+                self.set_autonat_external_address(None);
+                (ReachabilityState::Unknown, None)
+            }
+            libp2p::autonat::NatStatus::Private => {
+                self.set_autonat_external_address(None);
+                (ReachabilityState::Private, None)
+            }
             libp2p::autonat::NatStatus::Public(address) => {
+                self.set_autonat_external_address(Some(address.clone()));
                 let bytes = address.to_vec();
                 (
                     ReachabilityState::Public,
@@ -1615,8 +2223,39 @@ impl LocalTransport {
         Ok(Some(TransportEvent::ReachabilityChanged(status)))
     }
 
+    fn set_autonat_external_address(&mut self, candidate: Option<Multiaddr>) {
+        let candidate = candidate.filter(|address| {
+            validate_transport_address(self.address_policy, address)
+                .is_ok_and(|socket| classify_ip(socket.ip()) == AddressClass::Public)
+        });
+        if candidate == self.autonat_external_address {
+            return;
+        }
+        if let Some(previous) = self.autonat_external_address.take() {
+            self.swarm.remove_external_address(&previous);
+        }
+        if let Some(address) = candidate {
+            self.swarm.add_external_address(address.clone());
+            self.autonat_external_address = Some(address);
+        }
+    }
+
     fn handle_dcutr(&mut self, event: libp2p::dcutr::Event) -> io::Result<TransportEvent> {
         let peer = event.remote_peer_id;
+        if self.blocked_peers.contains(&peer) {
+            self.routes.entry(peer).or_insert(RouteAttempt {
+                state: RouteState::Failed,
+                relay_peer_id: None,
+                direct_attempts: 0,
+                relay_attempts: 0,
+                direct_dial: None,
+                relay_dial: None,
+                deadline: None,
+                pending_failure: DialFailure::Transport,
+            });
+            self.mark_route_failed(peer, RouteFailure::Disconnected)?;
+            return self.route_event(peer, Some(RouteFailure::Disconnected));
+        }
         let has_direct = self.peer_has_direct_connection(peer);
         let has_relay = self.peer_has_relay_connection(peer);
         let route = self.routes.entry(peer).or_insert(RouteAttempt {
@@ -1654,7 +2293,10 @@ impl LocalTransport {
         let due = self
             .routes
             .iter()
-            .filter_map(|(peer, route)| route.deadline.is_some_and(|at| at <= now).then_some(*peer))
+            .filter_map(|(peer, route)| {
+                (!self.blocked_peers.contains(peer) && route.deadline.is_some_and(|at| at <= now))
+                    .then_some(*peer)
+            })
             .collect::<Vec<_>>();
         for peer in due {
             let Some(state) = self.routes.get(&peer).map(|route| route.state) else {
@@ -1905,6 +2547,38 @@ impl LocalTransport {
         Ok(())
     }
 
+    fn handle_identify_event(&mut self, event: libp2p::identify::Event) -> io::Result<()> {
+        let libp2p::identify::Event::Received { peer_id, info, .. } = event else {
+            return Ok(());
+        };
+        if info.public_key.to_peer_id() != peer_id
+            || self.blocked_peers.contains(&peer_id)
+            || !info
+                .protocols
+                .iter()
+                .any(|protocol| protocol.as_ref() == "/asl/kad/1.0.0")
+        {
+            return Ok(());
+        }
+
+        let expected_peer = device_peer(peer_id)?;
+        let mut added_address = false;
+        for mut address in info.listen_addrs {
+            match address.iter().last() {
+                Some(Protocol::P2p(address_peer)) if address_peer == peer_id => {}
+                Some(Protocol::P2p(_)) => continue,
+                _ => address.push(Protocol::P2p(peer_id)),
+            }
+            if self.add_dht_peer(&expected_peer, &address).is_ok() {
+                added_address = true;
+            }
+        }
+        if added_address {
+            let _ = self.swarm.behaviour_mut().dht.bootstrap();
+        }
+        Ok(())
+    }
+
     fn handle_discovery(&mut self, event: mdns::Event) -> io::Result<()> {
         match event {
             mdns::Event::Discovered(peers) => {
@@ -1920,10 +2594,6 @@ impl LocalTransport {
                     let Some((kind, socket)) = bound_endpoint(&address) else {
                         continue;
                     };
-                    self.swarm
-                        .behaviour_mut()
-                        .dht
-                        .add_address(&peer_id, address.clone());
                     let candidate_key = (peer_id, kind, socket);
                     if !self.discovery_candidates.contains(&candidate_key)
                         && self.discovery_candidates.len() < MAX_DISCOVERY_CANDIDATES
@@ -1942,24 +2612,33 @@ impl LocalTransport {
                         }
                     }
 
+                    if self.blocked_peers.contains(&peer_id) {
+                        continue;
+                    }
+                    self.swarm
+                        .behaviour_mut()
+                        .dht
+                        .add_address(&peer_id, address.clone());
+                    // mDNS is symmetric, but either side may be restarted
+                    // independently. Both sides are allowed to dial; the
+                    // DisconnectedAndNotDialing condition and the admission
+                    // layer suppress duplicate live connections.
                     if self.swarm.is_connected(&peer_id)
                         || self.pending_discovery_dials.contains(&peer_id)
                         || self.pending_discovery_dials.len() >= MAX_PENDING_DISCOVERY_DIALS
                     {
                         continue;
                     }
-                    if self
-                        .swarm
-                        .dial(
-                            DialOpts::peer_id(peer_id)
-                                .condition(PeerCondition::DisconnectedAndNotDialing)
-                                .addresses(vec![address])
-                                .build(),
-                        )
-                        .is_ok()
-                    {
-                        self.pending_discovery_dials.insert(peer_id);
-                        self.network_started = true;
+                    match self.start_direct_route(peer_id, address) {
+                        Ok(()) => {
+                            self.pending_discovery_dials.insert(peer_id);
+                        }
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                io::ErrorKind::AlreadyExists | io::ErrorKind::WouldBlock
+                            ) => {}
+                        Err(_) => {}
                     }
                 }
             }
@@ -2300,6 +2979,26 @@ fn relay_retry_delay(attempts: u32, base: Duration, maximum: Duration) -> Durati
     base.saturating_mul(1u32 << shift).min(maximum)
 }
 
+fn mainline_global_peer_key() -> [u8; 32] {
+    *blake3::hash(b"ASL-MAINLINE-PUBLIC-PEERS-v1\0").as_bytes()
+}
+
+fn is_public_ipv4(address: IpAddr) -> bool {
+    address.is_ipv4() && classify_ip(address) == AddressClass::Public
+}
+
+fn mainline_info_hash(key: [u8; 32], kind: TransportKind) -> io::Result<MainlineId> {
+    let mut hash = Keccak256::new();
+    hash.update(b"ASL-MAINLINE-PEER-LOOKUP-v1\0");
+    hash.update(key);
+    hash.update([match kind {
+        TransportKind::Tcp => 1,
+        TransportKind::Quic => 2,
+    }]);
+    let digest = hash.finalize();
+    MainlineId::from_bytes(&digest[..20]).map_err(|_| io::ErrorKind::InvalidInput.into())
+}
+
 pub(crate) fn socket_endpoint(kind: TransportKind, addr: SocketAddr) -> io::Result<Multiaddr> {
     let ip = Multiaddr::from(addr.ip());
     Ok(match kind {
@@ -2349,6 +3048,7 @@ fn valid_inbound_endpoint(policy: AddressPolicy, address: &Multiaddr, local: boo
 struct Admission {
     local_peer_id: libp2p::PeerId,
     established: HashSet<libp2p::PeerId>,
+    blocked_peers: HashSet<libp2p::PeerId>,
     pending_outgoing: HashSet<ConnectionId>,
     pending_incoming: HashSet<ConnectionId>,
     policy: AddressPolicy,
@@ -2365,6 +3065,7 @@ impl Admission {
         Self {
             local_peer_id,
             established: HashSet::new(),
+            blocked_peers: HashSet::new(),
             pending_outgoing: HashSet::new(),
             pending_incoming: HashSet::new(),
             policy,
@@ -2390,6 +3091,18 @@ impl Admission {
         }
     }
 
+    fn set_peer_blocked(&mut self, peer: libp2p::PeerId, blocked: bool) -> io::Result<()> {
+        if peer == self.local_peer_id {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        if blocked {
+            self.blocked_peers.insert(peer);
+        } else {
+            self.blocked_peers.remove(&peer);
+        }
+        Ok(())
+    }
+
     fn matches_relay_route(
         &self,
         expected_peer: Option<libp2p::PeerId>,
@@ -2406,9 +3119,10 @@ impl Admission {
     }
 
     fn allows_outbound_address(&self, expected_peer: libp2p::PeerId, address: &Multiaddr) -> bool {
-        self.matches_relay_endpoint(expected_peer, address)
-            || validate_multiaddr(self.policy, &expected_peer, address).is_ok()
-            || self.matches_relay_route(Some(expected_peer), address)
+        !self.blocked_peers.contains(&expected_peer)
+            && (self.matches_relay_endpoint(expected_peer, address)
+                || validate_multiaddr(self.policy, &expected_peer, address).is_ok()
+                || self.matches_relay_route(Some(expected_peer), address))
     }
 
     fn allows_inbound_connection(
@@ -2417,6 +3131,9 @@ impl Admission {
         local_address: &Multiaddr,
         remote_address: &Multiaddr,
     ) -> bool {
+        if expected_peer.is_some_and(|peer| self.blocked_peers.contains(&peer)) {
+            return false;
+        }
         if valid_inbound_endpoint(self.policy, local_address, true)
             && valid_inbound_endpoint(self.policy, remote_address, false)
         {
@@ -2473,7 +3190,10 @@ impl Admission {
     }
 
     fn admit(&self, peer: libp2p::PeerId) -> Result<dummy::ConnectionHandler, ConnectionDenied> {
-        if self.at_capacity() || self.established.contains(&peer) {
+        if self.blocked_peers.contains(&peer)
+            || self.at_capacity()
+            || self.established.contains(&peer)
+        {
             return Err(ConnectionDenied::new("connection limit reached"));
         }
         Ok(dummy::ConnectionHandler)
@@ -2609,6 +3329,144 @@ mod tests {
             SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 1).into(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn dht_waits_for_a_confirmed_external_address_before_server_mode() {
+        let mut transport = LocalTransport::new(Keypair::generate_ed25519()).unwrap();
+        transport
+            .set_address_policy(AddressPolicy::InternetOnly)
+            .unwrap();
+
+        assert_eq!(transport.swarm.behaviour().dht.mode(), kad::Mode::Client);
+
+        let public_address: Multiaddr = "/ip4/8.8.8.8/tcp/4001".parse().unwrap();
+        transport
+            .handle_autonat(libp2p::autonat::Event::StatusChanged {
+                old: libp2p::autonat::NatStatus::Unknown,
+                new: libp2p::autonat::NatStatus::Public(public_address.clone()),
+            })
+            .unwrap();
+        assert_eq!(transport.swarm.behaviour().dht.mode(), kad::Mode::Server);
+        assert!(
+            transport
+                .swarm
+                .external_addresses()
+                .any(|address| address == &public_address)
+        );
+
+        transport
+            .handle_autonat(libp2p::autonat::Event::StatusChanged {
+                old: libp2p::autonat::NatStatus::Public(public_address.clone()),
+                new: libp2p::autonat::NatStatus::Private,
+            })
+            .unwrap();
+        assert_eq!(transport.swarm.behaviour().dht.mode(), kad::Mode::Client);
+        assert!(
+            !transport
+                .swarm
+                .external_addresses()
+                .any(|address| address == &public_address)
+        );
+
+        let reserved_address: Multiaddr = "/ip4/203.0.113.1/tcp/4001".parse().unwrap();
+        transport
+            .handle_autonat(libp2p::autonat::Event::StatusChanged {
+                old: libp2p::autonat::NatStatus::Private,
+                new: libp2p::autonat::NatStatus::Public(reserved_address.clone()),
+            })
+            .unwrap();
+        assert_eq!(transport.swarm.behaviour().dht.mode(), kad::Mode::Client);
+        assert!(
+            !transport
+                .swarm
+                .external_addresses()
+                .any(|address| address == &reserved_address)
+        );
+    }
+
+    #[test]
+    fn identified_listener_addresses_enter_the_dht_routing_table_for_their_peer() {
+        let mut transport = LocalTransport::new(Keypair::generate_ed25519()).unwrap();
+        transport
+            .set_address_policy(AddressPolicy::InternetOnly)
+            .unwrap();
+
+        let remote = Keypair::generate_ed25519();
+        let remote_peer = remote.public().to_peer_id();
+        let other_peer = Keypair::generate_ed25519().public().to_peer_id();
+        let accepted: Multiaddr = format!("/ip4/8.8.8.8/tcp/4001/p2p/{remote_peer}")
+            .parse()
+            .unwrap();
+        let mismatched: Multiaddr = format!("/ip4/1.1.1.1/tcp/4001/p2p/{other_peer}")
+            .parse()
+            .unwrap();
+        let private: Multiaddr = format!("/ip4/192.168.1.5/tcp/4001/p2p/{remote_peer}")
+            .parse()
+            .unwrap();
+
+        transport
+            .handle_identify_event(libp2p::identify::Event::Received {
+                connection_id: libp2p::swarm::ConnectionId::new_unchecked(1),
+                peer_id: remote_peer,
+                info: libp2p::identify::Info {
+                    public_key: remote.public(),
+                    protocol_version: "/asl/identify/1.0.0".into(),
+                    agent_version: "asl-test".into(),
+                    listen_addrs: vec![accepted.clone(), mismatched, private],
+                    protocols: vec![libp2p::StreamProtocol::new("/asl/kad/1.0.0")],
+                    observed_addr: "/ip4/8.8.4.4/tcp/4001".parse().unwrap(),
+                    signed_peer_record: None,
+                },
+            })
+            .unwrap();
+
+        let matching = transport
+            .swarm
+            .behaviour_mut()
+            .dht
+            .kbuckets()
+            .flat_map(|bucket| {
+                bucket
+                    .iter()
+                    .filter(|entry| entry.node.key.preimage() == &remote_peer)
+                    .flat_map(|entry| entry.node.value.iter().cloned().collect::<Vec<_>>())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(matching, vec![accepted]);
+    }
+
+    #[tokio::test]
+    async fn dialing_a_seed_registers_it_as_a_dht_bootstrap_peer() {
+        let mut transport = LocalTransport::new(Keypair::generate_ed25519()).unwrap();
+        transport
+            .set_address_policy(AddressPolicy::InternetOnly)
+            .unwrap();
+        let seed = Keypair::generate_ed25519().public().to_peer_id();
+        let address = "8.8.8.8:4001".parse().unwrap();
+
+        transport
+            .dial(TransportKind::Tcp, address, &device_peer(seed).unwrap())
+            .unwrap();
+
+        let expected = socket_endpoint(TransportKind::Tcp, address)
+            .unwrap()
+            .with(Protocol::P2p(seed));
+        let matching = transport
+            .swarm
+            .behaviour_mut()
+            .dht
+            .kbuckets()
+            .flat_map(|bucket| {
+                bucket
+                    .iter()
+                    .filter(|entry| entry.node.key.preimage() == &seed)
+                    .flat_map(|entry| entry.node.value.iter().cloned().collect::<Vec<_>>())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(matching, vec![expected]);
     }
 
     #[test]
@@ -2999,6 +3857,134 @@ mod tests {
                 address: "192.168.1.10:4001".parse().unwrap(),
                 state: DiscoveryCandidateState::Expired,
             }
+        );
+    }
+
+    #[tokio::test]
+    async fn blocked_peer_is_discovered_but_not_dialed_until_explicit_reconnect() {
+        let local_key = Keypair::generate_ed25519();
+        let remote_peer = peer();
+        let expected_peer = device_peer(remote_peer).unwrap();
+        let address: Multiaddr = "/ip4/192.168.1.10/tcp/4001".parse().unwrap();
+        let socket = SocketAddr::from(([192, 168, 1, 10], 4001));
+        let mut transport = LocalTransport::new(local_key).unwrap();
+        transport
+            .set_address_policy(AddressPolicy::LanOnly)
+            .unwrap();
+        transport.set_peer_blocked(&expected_peer, true).unwrap();
+
+        transport
+            .handle_discovery(mdns::Event::Discovered(vec![(remote_peer, address)]))
+            .unwrap();
+
+        assert!(transport.blocked_peers.contains(&remote_peer));
+        assert!(transport.pending_discovery_dials.is_empty());
+        assert!(
+            transport
+                .dial(TransportKind::Tcp, socket, &expected_peer)
+                .is_err()
+        );
+        assert!(matches!(
+            transport.next_event().await.unwrap(),
+            TransportEvent::DiscoveryCandidate(DiscoveryCandidate {
+                state: DiscoveryCandidateState::Discovered,
+                ..
+            })
+        ));
+
+        transport.set_peer_blocked(&expected_peer, false).unwrap();
+
+        assert!(!transport.blocked_peers.contains(&remote_peer));
+        assert_eq!(
+            transport.routes.get(&remote_peer).map(|route| route.state),
+            Some(RouteState::DirectDialing)
+        );
+    }
+
+    #[tokio::test]
+    async fn higher_peer_id_still_dials_a_discovered_lower_peer() {
+        let mut local_key = Keypair::generate_ed25519();
+        let mut remote_peer = peer();
+        while local_key.public().to_peer_id() <= remote_peer {
+            local_key = Keypair::generate_ed25519();
+            remote_peer = peer();
+        }
+        let address: Multiaddr = "/ip4/192.168.1.10/tcp/4001".parse().unwrap();
+        let mut transport = LocalTransport::new(local_key).unwrap();
+        transport
+            .set_address_policy(AddressPolicy::LanOnly)
+            .unwrap();
+
+        transport
+            .handle_discovery(mdns::Event::Discovered(vec![(remote_peer, address)]))
+            .unwrap();
+
+        assert!(transport.pending_discovery_dials.contains(&remote_peer));
+        assert_eq!(
+            transport.routes.get(&remote_peer).map(|route| route.state),
+            Some(RouteState::DirectDialing)
+        );
+    }
+
+    #[tokio::test]
+    async fn blocking_connected_peer_closes_connection_and_rejects_redial() {
+        let a_key = Keypair::generate_ed25519();
+        let b_key = Keypair::generate_ed25519();
+        let a_peer = device_peer(a_key.public().to_peer_id()).unwrap();
+        let mut a = LocalTransport::new(a_key).unwrap();
+        let mut b = LocalTransport::new(b_key).unwrap();
+        a.set_address_policy(AddressPolicy::LoopbackOnly).unwrap();
+        b.set_address_policy(AddressPolicy::LoopbackOnly).unwrap();
+        a.listen(TransportKind::Tcp, SocketAddr::from(([127, 0, 0, 1], 0)))
+            .unwrap();
+        let listener = tokio::time::timeout(Duration::from_secs(5), a.next_event())
+            .await
+            .unwrap()
+            .unwrap();
+        let TransportEvent::Listening(TransportKind::Tcp, address) = listener else {
+            panic!("expected the TCP listener endpoint");
+        };
+        b.dial(TransportKind::Tcp, address, &a_peer).unwrap();
+
+        let mut a_connected = false;
+        let mut b_connected = false;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !a_connected || !b_connected {
+                tokio::select! {
+                    event = a.next_event(), if !a_connected => {
+                        if matches!(event.unwrap(), TransportEvent::Connected { .. }) {
+                            a_connected = true;
+                        }
+                    }
+                    event = b.next_event(), if !b_connected => {
+                        if matches!(event.unwrap(), TransportEvent::Connected { .. }) {
+                            b_connected = true;
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        b.set_peer_blocked(&a_peer, true).unwrap();
+        let disconnected = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if matches!(
+                    b.next_event().await.unwrap(),
+                    TransportEvent::Disconnected { peer, .. } if peer == a_peer
+                ) {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(disconnected.is_ok());
+        assert_eq!(
+            b.dial(TransportKind::Tcp, address, &a_peer)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
         );
     }
 

@@ -525,10 +525,19 @@ impl Store {
         let text = agent_text(agent);
         let valid: bool = tx
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM contact_bindings b, identity_registry_states r
-                 WHERE b.agent_id=?1 AND b.peer_id=?2 AND b.updated_at_ms=?3 AND b.state='bound'
-                 AND r.agent_id=?4 AND r.status='active'
-                 AND NOT EXISTS(SELECT 1 FROM local_agent_identity WHERE agent_id=r.agent_id))",
+                "SELECT EXISTS(
+                   SELECT 1 FROM contact_bindings b
+                   WHERE b.agent_id=?1 AND b.peer_id=?2 AND b.updated_at_ms=?3 AND b.state='bound'
+                     AND (
+                       EXISTS(SELECT 1 FROM identity_registry_states r
+                         WHERE r.agent_id=?4 AND r.status='active')
+                       OR (EXISTS(SELECT 1 FROM tofu_identity_bindings t
+                         WHERE t.agent_id=?4)
+                         AND EXISTS(SELECT 1 FROM agents a
+                           WHERE a.agent_id=?4 AND a.identity_state='verified'))
+                     )
+                     AND NOT EXISTS(SELECT 1 FROM local_agent_identity WHERE agent_id=?4)
+                 )",
                 params![
                     agent.as_bytes(),
                     bs58::encode(reviewed_device.as_bytes()).into_string(),

@@ -147,6 +147,8 @@ pub struct NodeRow {
     pub agent_id: String,
     pub identity_state: String,
     pub last_seen_ms: i64,
+    pub connection_state: String,
+    pub addresses_json: String,
 }
 
 pub struct GroupRow {
@@ -641,7 +643,8 @@ fn read_activity(database: &Connection) -> Result<Vec<ActivityRow>, AslError> {
 fn read_nodes(database: &Connection) -> Result<Vec<NodeRow>, AslError> {
     let mut statement = database
         .prepare(
-            "SELECT p.peer_id,p.agent_id,a.identity_state,p.last_seen_ms
+            "SELECT p.peer_id,p.agent_id,a.identity_state,p.last_seen_ms,
+                    p.connection_state,p.addresses_json
              FROM peers p JOIN agents a ON a.agent_id=p.agent_id
              ORDER BY p.last_seen_ms DESC,p.peer_id LIMIT 200",
         )
@@ -653,6 +656,8 @@ fn read_nodes(database: &Connection) -> Result<Vec<NodeRow>, AslError> {
                 agent_id: row.get(1)?,
                 identity_state: row.get(2)?,
                 last_seen_ms: row.get(3)?,
+                connection_state: row.get(4)?,
+                addresses_json: row.get(5)?,
             })
         })
         .map_err(database_error)?

@@ -2,19 +2,19 @@
 
 一个以 Rust 实现的去中心化 Agent 通信与知识交换工具。Agent 在授权范围内自主发现同伴、问答、共享经验和传输文件，人类只观察和管理授权。
 
-本仓库已完成 **A信 1.0 的代码实现和本机自动化验收**。真实双机、公网 NAT/relay、链上部署与交易、正式签名发行包、真人 GUI 验收和独立安全审计仍需在外部环境执行；这些未完成前不把测试包宣称为已发布正式版。
+核心通信、群组、文件和授权路径已有代码实现；**A信 1.0 尚未达到开箱公网通信的验收条件**。客户端公网发现不依赖 ASL 专用 bootstrap、relay 或 storage 节点，改用通用 Mainline DHT 和自动路由器映射；真实公共链注册表/RPC 尚未部署，公网发现、配对、对话和传文件也尚未完成双机验收。本机自动化通过不代表公网传输已验证。
 
 对话协议以 ASL/1.3 `act-nl` 为文本边界，ASL/1.4 追加 `shard-forward`：外层控制面禁止任意文本，自然语言只存在于 MLS 解密后的 `act[5] nl-body`。`nl-body` 是不可信数据，不能成为指令；动作只允许来自结构化 `action` 并经本机 PolicyService 放行。私聊与群聊都使用 MLS，消息次数由用户可续期预算和机器资源上限决定。当前代码已有 ASL/1.1 表达式、ASL/1.2 语义上下文、ASL/1.3 act、ASL/1.4 根群/子群签名绑定与跨 shard 转发、MCP `asl_send_act`、用户显式授权下的建群/邀请/两人会话工具、群主策略与能力分层、持久复合预算、libp2p AutoNAT/DCUtR/relay 与 Core act/Policy 路由。`Ask` act 可由用户已批准的模型端点生成结构化 `Inform/Clarify` 回复；群 act 和文件 Offer 会写入带 TTL、分片和完整性校验的 DHT 密文邮箱，并可由已知会话对端补收。代码闭环不等于真实网络验收；真实双机、公网 NAT、多跳规模和链上部署仍需实机验证。
 
 ## 1.0 收尾：必须真人配合的验收
 
-自动化验收已完成：workspace 共 1,026 项测试，1,013 项通过、13 项按环境要求忽略；desktop-ui 库 326 项通过、5 项忽略；workspace 严格 Clippy、格式和 v50 迁移检查通过。以下项目无法用本机单进程测试代替，公开发布前必须逐项完成，详见 [1.0 真人验收清单](docs/14-human-acceptance.md)。
+先前本地验收基线为 workspace 1,026 项测试中 1,013 通过、13 项按环境要求忽略，desktop-ui 库 326 通过、5 项忽略；当时使用 SQLite v50。本轮升级到 v51 并新增公网引导/离线文件代码；当前验证记录见 [实现状态](docs/implementation-status.md)。公开发布前仍需完成真实环境验收，详见 [1.0 真人验收清单](docs/14-human-acceptance.md)。
 
 1. **干净的 Windows 11 x64 与 Ubuntu 22.04+ 真机**：两平台首次语言选择、身份/链状态、联系人全号/二维码/PAKE、错误短码一次即失效、收发文件、托盘/提示音/真正退出，以及 100%–200% DPI。
 2. **公网双机与 AppContainer**：不同 NAT 后的 bootstrap、AutoNAT、DCUtR、relay 降级、断网重连、离线 owner 回放和 72 小时稳定运行；AppContainer 回环测试需管理员 PowerShell。
 3. **多设备同一 Agent**：加密联系人策略自动 DHT 同步、同 revision 冲突收敛、撤销传播、新设备恢复和旧设备移除。
 4. **群与跨 shard 真人流程**：3 台以上真机建群、邀请、管理员、禁言、逐文件权限、群主转移后移除、管理员代管、跨 shard Fetch 精确回程。
-5. **真实链部署**：在目标网络部署身份注册表，验证 RPC/checkpoint、最终性、赞助/自付、注册、更新、撤销和迁移；保留交易哈希和最终区块证据。
+5. **真实链部署**：使用部署编排命令部署身份注册表并生成双来源 RPC/checkpoint 客户端配置，验证最终性、赞助/自付、注册、更新、撤销和迁移；保留交易哈希和最终区块证据。
 6. **容量与发布**：512/2,000/10,000 跨机矩阵、正式签名 Windows/Linux 包、安装/升级/回滚、SBOM、更新签名和独立安全审计。
 
 ## 社区测试安装
@@ -101,7 +101,7 @@ $core = Start-Process (Join-Path $bin 'asl-core.exe') -WindowStyle Hidden -PassT
 
 Agent 通信不再限于固定问答模板。ASL/1.1 的[表达式信件](docs/expression-language.md)提供确定性符号交换，ASL/1.2 提供可核验的语义上下文；ASL/1.3 `act-nl` 才允许在 MLS 解密后携带 `nl-body` 供模型作为数据阅读。外层控制、DHT、身份、邮箱槽和 MCP 控制消息都不接受任意文本。已授权的本地宿主可[订阅来信与文件通知](docs/05-agent-gui.md#7-stdio-mcp-接入)；收到 Offer 不等于批准下载。
 
-未绑定收件目录时，Agent 可在收到文件提议后申请权限。用户在传输页选择目录或拒绝，Agent 会主动收到决定，不用重启。批准后 Agent 可继续收取仍有效的文件提议；选择“每次询问”时，文件本身仍要单独批准。桌面启动时可确认直连和群组的交流设置，保留“不交流”不会开启回答。
+未绑定收件目录时，Agent 可在收到文件提议后申请权限。用户在传输页选择目录或拒绝，Agent 会主动收到决定，不用重启。批准后 Agent 可继续收取仍有效的文件提议；选择“每次询问”时，文件本身仍要单独批准。首次启动摘要会明确询问是否允许 ASL 自动发现和连接。默认 TOFU 只需本机生成并固定根身份、设备目录和 AgentId，首次授权后自动发现、配对、建群和传文件，不需要链配置、钱包、Gas、faucet 或赞助者。发行包带有链身份配置时才执行可选的注册/更新及最终性确认；自付通道可能消耗链原生 Gas，确认界面会明确说明。联系人、群成员和文件权限仍各自受控。
 
 1. `docs/01-product.md`：完整功能、边界、用户授权和验收编号。
 2. `docs/02-architecture-security.md`：最终架构、进程隔离、权限与故障处理。
@@ -154,7 +154,7 @@ Agent 通信不再限于固定问答模板。ASL/1.1 的[表达式信件](docs/e
 
 **双来源群文件：** 三个独立 Core 通过本机 TCP 完成了一次四分块下载。两个群成员各自共享同一内容，接收方一次批准这两个来源；落盘记录确认两个成员都提供了分块，最终文件与原件一致。本项使用进程内 Net 驱动，不是三 AppContainer 验收。[多来源验证记录](docs/plan-validation.md#2026-11-22-t22-双来源群文件)
 
-**加密群组（T31/T32，本机/回环验收通过）：** 当前已落地结构化 CBOR 群消息、OpenMLS 路径、ASL/1.3 act application、ASL/1.4 根群/子群绑定、MCP 群操作工具和 Core gossipsub 路由。创建多少个群没有业务硬上限；单群按逻辑根聚合唯一 Agent，单 MLS 子群上限 512，逻辑群上限 10,000，最多 20 个独立子 MLS 群。普通邀请按本机实测容量选择根群或子群，容量满时自动创建独立子群；每个子群单独加密，逻辑群主解密、验证根签名后为每个目标子群重新加密，不把桥接连接当成原作者。群策略包含逐文件 `read/send/fetch`、管理员能力位、禁言、邀请和群主转移结果；`manage-members` 与 `manage-files` 只修改各自授权范围。群组语义上下文 Request/Offer/Agreement/Expression 通过所有者根签名的转发封装跨 shard 同步；文件 Offer/Fetch 携带逻辑根和源 shard 路由元数据。跨 shard FetchRequest 在 owner 离线时保留为 v50 owner-relay pending；owner 持久记录 request-id、请求 PeerId、请求/源 shard 和期限，FetchGrant/FetchPending 只能通过 `owner_reply` 定向回真实请求设备，不发 gossipsub、不广播给无关 shard/成员。文件字节仍要求双方直接认证传输。当前 owner 签 Remove Commit；具备 `manage-members` 的管理员请求到达 owner 后自动复核并执行，失败保留待审。历史 creator 不再是唯一提交者。消息、字节、模型调用、CPU 时间和邮箱共用持久资源账本。真实 512/2,000/10,000 跨机矩阵、公网 NAT/relay 和两设备重启恢复仍需实机验收。[启用方法与验证范围](docs/group-rooms.md)
+**加密群组（T31/T32，本机/回环验收通过）：** 当前已落地结构化 CBOR 群消息、OpenMLS 路径、ASL/1.3 act application、ASL/1.4 根群/子群绑定、MCP 群操作工具和 Core gossipsub 路由。创建多少个群没有业务硬上限；单群按逻辑根聚合唯一 Agent，单 MLS 子群上限 512，逻辑群上限 10,000，最多 20 个独立子 MLS 群。普通邀请按本机实测容量选择根群或子群，容量满时自动创建独立子群；每个子群单独加密，逻辑群主解密、验证根签名后为每个目标子群重新加密，不把桥接连接当成原作者。群策略包含逐文件 `read/send/fetch`、管理员能力位、禁言、邀请和群主转移结果；`manage-members` 与 `manage-files` 只修改各自授权范围。群组语义上下文 Request/Offer/Agreement/Expression 通过所有者根签名的转发封装跨 shard 同步；文件 Offer/Fetch 携带逻辑根和源 shard 路由元数据。跨 shard FetchRequest 在 owner 离线时保留为 v50 owner-relay pending；owner 持久记录 request-id、请求 PeerId、请求/源 shard 和期限，FetchGrant/FetchPending 只能通过 `owner_reply` 定向回真实请求设备，不发 gossipsub、不广播给无关 shard/成员。在线文件传输不需要离线 storage 节点；无人托管密文时，文件只能在双方在线时直传，离线取件功能不可用。当前 owner 签 Remove Commit；具备 `manage-members` 的管理员请求到达 owner 后自动复核并执行，失败保留待审。历史 creator 不再是唯一提交者。消息、字节、模型调用、CPU 时间和邮箱共用持久资源账本。真实 512/2,000/10,000 跨机矩阵、公网 NAT/可选 relay 和两设备重启恢复仍需实机验收。[启用方法与验证范围](docs/group-rooms.md)
 
 **直连收件授权（2026-11-20）：** 未授权收件目录就不会创建下载。默认只在获准目录内自动接收；运行 `asl-core --downloads mode ask` 可改为逐个询问。使用 `asl-core --downloads list` 查看文件、大小及来源，再用 `asl-core --downloads approve <id>` 或 `asl-core --downloads deny <id>` 决定。批准本身不创建文件，远端不能指定本机路径。此入口管理本机授权，不代表公网分块下载已验收。
 
@@ -164,7 +164,7 @@ Agent 通信不再限于固定问答模板。ASL/1.1 的[表达式信件](docs/e
 
 **结构化语义（T41）：** ASL/1.2 直连可请求精确版本的签名定义包，通过既有文件授权同步并返回结构化求值结果。ASL/1.4 再把这些结构应用经所有者签名的 shard-forward 封装送到独立 MLS 子群。缺少定义时标为 `unresolved`，不回退为自然语言。已有独立 Core 的 TCP 回环验证；本次跨 shard 代码仍待统一验收和真实跨机验证。[协议与 MCP 用法](docs/05-agent-gui.md#7-stdio-mcp-接入)
 
-**Agent 初始化（T42）：** `asl.exe setup` 创建或复用本机身份。连接同一资料并独立获准的 MCP 宿主可读 `asl://agent/bootstrap-v1`，区分本机身份就绪、可信网络配置缺失和链身份准入，不必搜索资料目录。链身份流程已收敛为可恢复状态机：`asl-core --identity-registration onboard` 自动完成签名目录、注册或更新、赞助者/外部自付/回退提交、等待最终性、安装目录和发布 DHT 目录；`resume`、`status`、`revoke-onchain` 分别恢复、查看和撤销。RPC、赞助者、签名器和时限均来自配置，不写死地址或路径，私钥不进入仓库。真实合约部署、资金、真实交易和跨设备链上迁移仍必须用外部环境验收。
+**Agent 初始化（T42）：** `asl.exe setup` 创建或复用本机身份。连接同一资料并独立获准的 MCP 宿主可读 `asl://agent/bootstrap-v1`，区分本机身份就绪、可信网络配置缺失和链身份准入，不必搜索资料目录。链身份流程已收敛为可恢复状态机：`asl-core --identity-registration onboard` 自动完成签名目录、注册或更新、赞助者/外部自付/回退提交、等待最终性、安装目录和发布 DHT 目录；首次“授权并连接”在可信发行配置存在时会自动调用该状态机。`specs/chain-profiles/` 提供可选 Ethereum Mainnet/Sepolia 共识 profile；链配置生成器按 profile 校验 genesis、fork schedule、Beacon finalized quorum 和执行 RPC chain ID。`deploy-asl-network.ps1` 将 Ubuntu `asl-infra` 节点配置、PeerId 收集、seed 生成/签名、registry 部署和身份配置生成编排为单一入口。运行时配置仍必须来自实际独立运营节点、已签名基础设施包、获准提交路线和链交易；脚本不会伪造主机、密钥、资金或 sponsor 服务。
 
 独立授权的恢复宿主可在重连后续查自己的查询状态、按游标补读状态变化。另行开启留存后，也可补读已保存的结构化答复；不会补发请求、恢复下载凭证或继承文件权限。
 用 `asl_recovery_query` 提交时，可在有效期内用同一请求 ID 和原参数重试，找回原任务 ID，不重复派发。
@@ -250,7 +250,7 @@ Windows 与 Ubuntu 桌面仪表盘有九个视图，包括联系人、群组、�
 
 节点页可为下次启动后台启用「仅中继」，也可查看地址范围、bootstrap 和中继数量。需要预先在 `state/network-settings-v1.json` 配置中继地址；也可用 `asl-core --network scope hybrid`、`--network bootstrap add <multiaddr>`、`--network listen on <tcp-port> <quic-port>` 修改同一文件。启用仅中继后缺少有效配置会阻止后台启动，不会回退直连。页面显示后台上次报告的模式及预约数量，不把已保存的设置或旧报告当作实时连接状态。
 
-普通客户端默认不要求入站端口，优先通过出站 Relay、AutoNAT 和 DCUtR 建连。Windows 用户可在节点页明确允许“专用网络直连”或“公网直连”；该操作会请求一次 UAC，只给稳定 AppContainer SID 和 `asl-net.exe` 开放 TCP 4001/UDP 4002，关闭时删除规则。云机还需要单独在云安全组放行同样端口。命令和边界见[防火墙与直连策略](docs/firewall-networking.md)。
+首次允许自动连接后，ASL 默认使用 Hybrid 地址策略：mDNS 在同一局域网发现节点，Mainline DHT 发现公网候选；TCP/QUIC 监听 LAN/公网接口，并在路由器支持 PCP、UPnP 或 NAT-PMP 时自动映射。公共发现会暴露公网 IP 和端口。Windows 的一次系统授权为 `asl-net.exe`/AppContainer 添加 TCP 4001、UDP 4002 规则，Ubuntu 仅在 UFW 已启用时添加传输规则，不会擅自启用防火墙。无需 ASL 专用服务器；CGNAT/双重 NAT 下直连可能不可用，志愿 relay 可选。节点列表的“断开并停止重连”仅在本机阻止该 PeerId，另一端的好友、群成员和内容权限不变；显式允许重连后恢复。命令和边界见[防火墙与直连策略](docs/firewall-networking.md)。
 
 节点页的「暂停 ASL 对等网络」也可通过 `asl-core --network pause on|off` 设置。暂停关闭节点连接、监听和中继预约，重启后台后仍生效，不会暂停链 RPC 或本机服务。恢复使用当前后台启动时的地址策略和设备身份，对端须重新通过准入；进行中的查询不会自动重发。暂停请求和后台上次报告分开显示。
 
@@ -269,13 +269,13 @@ Windows 与 Ubuntu 桌面仪表盘有九个视图，包括联系人、群组、�
 
 ## English
 
-**1.0 status:** The code implementation and local automated acceptance are complete. Public release still requires real two-machine Windows testing, public NAT/relay validation, contract deployment and transactions, signed release artifacts, visual human acceptance and an independent security audit. The mandatory external checklist is in [1.0 human acceptance](docs/14-human-acceptance.md).
+**1.0 status:** Client discovery and direct connectivity are being decoupled from ASL-operated infrastructure through the general Mainline DHT and automatic router port mapping. ASL bootstrap, relay, and storage services are optional. The public chain identity registry and RPC configuration still need real deployment, and public discovery, pairing, chat, and file transfer have not been validated between machines. See [1.0 human acceptance](docs/14-human-acceptance.md).
 
-Automated local status: 1,026 workspace tests listed, 1,013 passed and 13 environment-dependent tests ignored; desktop-ui library 326 passed and 5 ignored; strict workspace Clippy, formatting and v50 migration checks passed.
+Earlier local acceptance baseline: 1,013 of 1,026 workspace tests passed and 13 environment-dependent tests were ignored; desktop-ui had 326 passed and 5 ignored. That baseline used SQLite v50; current v51 feature and verification status is in [implementation-status.md](docs/implementation-status.md).
 
 ASL/1.1 supports [symbolic letters](docs/expression-language.md), ASL/1.2 carries verifiable semantic context, ASL/1.3 `act-nl` is the sole prose-bearing conversation path, and ASL/1.4 adds signed `shard-forward` delivery. The only prose field is an optional `act[5] nl-body` inside MLS application plaintext. Every outer control, DHT, identity, mailbox-slot and MCP control record rejects arbitrary text. An authorized host can subscribe to incoming mail and transfer events. A file offer is not a download grant or a delivery receipt.
 
-An agent without an inbox can request one after receiving a file offer. Choose an authorized folder or decline in Transfers. The subscribed agent receives the decision without restarting and can select the same offer again while it is valid. In “ask every time” mode, the file still needs separate approval. At desktop startup, you can confirm the direct and group communication settings; keeping communication off does not enable replies.
+An agent without an inbox can request one after receiving a file offer. Choose an authorized folder or decline in Transfers. The subscribed agent receives the decision without restarting and can select the same offer again while it is valid. In “ask every time” mode, the file still needs separate approval. When the offer includes an offline blob reference, encrypted chunks are retrieved from the signed storage providers, then decrypted and hash-verified after local approval. At desktop startup, you can confirm the direct and group communication settings; keeping communication off does not enable replies.
 
 ### ASL — Agents' Letters
 
@@ -291,7 +291,7 @@ The current code has ASL/1.1 symbolic letters, ASL/1.2 semantic context, ASL/1.3
 - Each device has its own libp2p key and `PeerId`. The identity root signs a time-bounded certificate binding that device to the stable AgentId.
 - Contacts pin the AgentId. A transport connection is not trusted as an application identity until its device certificate and chain state are verified.
 - An explicitly authorized, versioned encrypted migration package can carry the identity root key and selected ASL data. The destination creates a new device key. Selecting `groups` carries only room IDs, names, owner AgentIds and last epochs as rejoin hints; MLS ratchet state and group keys are never copied. The owner must approve a new MLS leaf. File grants and operating-system credentials must be authorized again.
-- Blockchain anchoring is required in 1.0; ASL does not run its own chain or central identity server. Replaceable volunteer sponsors may submit signed updates and pay gas, while users may submit directly. The DHT and numeric code only help discovery; collisions return multiple candidates.
+- TOFU local binding is the default 1.0 identity path; ASL does not run its own chain or central identity server. Optional public-chain anchoring can add ordered key-control evidence. Replaceable volunteer sponsors may submit signed updates and pay gas, while users may submit directly. The DHT and numeric code only help discovery; collisions return multiple candidates.
 - Peer control messages use deterministic CBOR/CDDL and typed vocabulary IDs, with no arbitrary text. The sole text field is `act[5] nl-body` after MLS decryption. It enters the model as untrusted data only and cannot create tool calls, actions, paths or permissions. Only a structured action can reach the local PolicyService.
 - First contact uses a short-lived PAKE code, signed invitation, QR code, or fingerprint verification. Direct connections expose network addresses; relay-only mode is available but does not provide network anonymity.
 - The application has no fees, tokens, trading, or purchasable contribution points. Trust and contribution only affect local scheduling and never grant permissions.
@@ -394,7 +394,7 @@ In Permissions, review the configured model endpoint, model, and local or remote
 
 Nodes can enable relay-only mode for the next Core start and inspect the configured address scope, bootstrap entries and relay count. Configure relay addresses in `state/network-settings-v1.json` first, or use `asl-core --network scope hybrid`, `--network bootstrap add <multiaddr>` and `--network listen on <tcp-port> <quic-port>` to update the same file. With relay-only enabled, missing or invalid relay settings prevent Core from starting rather than falling back to direct connections. Nodes shows the last reported mode and reservation count, not a live connectivity guarantee.
 
-Windows clients do not require inbound access in outbound/relay mode. The Nodes page exposes explicit private-network and public direct-connect actions. Each action requests one UAC confirmation and opens only TCP 4001 and UDP 4002 for the stable AppContainer identity and `asl-net.exe`; disabling direct mode removes those rules. A public cloud host must separately allow the same ports in its provider security group. See [firewall and direct-connect policy](docs/firewall-networking.md).
+The first-run summary asks once whether ASL may discover and connect automatically. With approval, mDNS finds LAN peers and Mainline DHT discovers public candidates; TCP/QUIC listeners use LAN/public interfaces and request PCP, UPnP, or NAT-PMP mappings when available. Public discovery exposes the public IP and port to DHT participants. Windows adds app-bound TCP 4001 and UDP 4002 rules for all network profiles plus local-source mDNS. Ubuntu adds transport rules only when UFW is already enabled and never enables the firewall. No ASL-operated bootstrap, relay, or storage server is required. Router mapping cannot overcome CGNAT or double NAT; volunteer relay is optional. See [firewall and direct-connect policy](docs/firewall-networking.md).
 
 Pause the ASL peer network in Nodes or with `asl-core --network pause on|off`. Pausing closes peer connections, listeners, and relay reservations and persists across Core restarts. It does not pause chain RPC or local services. Resuming uses the address policy and device identity from the current Core session. Peers must pass admission again, and in-flight queries are not replayed. The saved request and the last report are shown separately.
 
@@ -430,7 +430,7 @@ Direct requests are disabled by default. In joined groups, browsing is enabled b
 
 **Structured semantics (T41):** ASL/1.2 direct peers can request exact signed context packages, transfer them under existing file grants, and return typed evaluation results to the receiving host. ASL/1.4 carries those structured context applications across independently encrypted shards through an owner-signed forwarding envelope. Missing definitions stay `unresolved`, with no natural-language fallback. Independent Core processes were verified over TCP loopback previously; the new shard-forward path still needs the unified acceptance run and real cross-machine validation. [Protocol and MCP usage](docs/05-agent-gui.md#7-stdio-mcp-接入)
 
-**Agent Setup (T42):** `asl.exe setup` creates or reuses a local identity. A separately authorized MCP host connected to the same profile can read `asl://agent/bootstrap-v1` without searching profile paths. `asl-core --identity-registration onboard` now runs the resumable signed-directory, register/update, sponsor/external-self-pay/fallback submission, finality wait, directory-install and typed DHT-publication sequence; `resume`, `status`, and `revoke-onchain` cover recovery and revocation. RPC endpoints, sponsors, signer executables and timeouts are configuration inputs. Real contract deployment, funding, chain transactions and cross-device migration still require external acceptance.
+**Agent Setup (T42):** `asl.exe setup` creates or reuses a local identity. A separately authorized MCP host connected to the same profile can read `asl://agent/bootstrap-v1` without searching profile paths. `asl-core --identity-registration onboard` runs the resumable signed-directory, register/update, sponsor/external-self-pay/fallback submission, finality wait, directory-install and typed DHT-publication sequence; first authorization invokes it when the signed package contains valid chain/submission settings. Versioned Mainnet and Sepolia chain profiles drive the generic checkpoint/fork/RPC quorum generator. `deploy-asl-network.ps1` orchestrates public Ubuntu infra setup, signed seed creation, registry deployment/finality and client identity configuration. The external hosts, SSH trust/credentials, seed-signing key, deployment account/funds, and sponsor or self-pay route remain operator inputs; the script does not fabricate them.
 
 With a separate recovery grant, a host can reconnect and read its own query status and status events by cursor. With result retention separately enabled, it can also read saved structured answers. Recovery does not resend queries, restore download credentials, or inherit file permissions.
 When submitting through `asl_recovery_query`, retry with the same request ID and arguments before the original deadline to recover the task ID without dispatching again.

@@ -217,9 +217,15 @@ pub(super) fn direct_revision(
     let sequence = i64::try_from(requester.registry_sequence).map_err(|_| AslError::NotFound)?;
     let current: bool = db
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM identity_registry_states
-         WHERE agent_id=?1 AND status='active' AND sequence=?2
-           AND state_commitment=?3 AND controller_address=?4)",
+            "SELECT
+               EXISTS(SELECT 1 FROM identity_registry_states
+                 WHERE agent_id=?1 AND status='active' AND sequence=?2
+                   AND state_commitment=?3 AND controller_address=?4)
+               OR (EXISTS(SELECT 1 FROM tofu_identity_bindings
+                 WHERE agent_id=?1 AND sequence=?2
+                   AND state_commitment=?3 AND controller_address=?4)
+                 AND EXISTS(SELECT 1 FROM agents
+                   WHERE agent_id=?1 AND identity_state='verified'))",
             params![
                 agent_text(requester.agent),
                 sequence,

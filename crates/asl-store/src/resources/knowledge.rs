@@ -63,9 +63,13 @@ impl SnapshotBroker {
         kind: &str,
     ) -> Result<Id128, AslError> {
         let max_bytes = i64::try_from(max_bytes).map_err(|_| AslError::QuotaExceeded)?;
-        let path = root.to_str().ok_or(AslError::InvalidStorageRoot)?;
-        let protected = write_protected_root(&self.home, root);
-        let capability = WriteGrant::open(root, &protected)?;
+        let requested_root = root;
+        let canonical_root = asl_policy::paths::canonicalize_existing_local_path(requested_root)?;
+        let path = requested_root
+            .to_str()
+            .ok_or(AslError::InvalidStorageRoot)?;
+        let protected = write_protected_root(&self.home, &canonical_root);
+        let capability = WriteGrant::open(&canonical_root, &protected)?;
         let identity = capability.identity();
         let id = random_id();
         let tx = immediate(&mut self.store.connection)?;
@@ -266,8 +270,10 @@ impl SnapshotBroker {
             file_id: parse_id(&file_id)?.0,
         };
         let root_path = PathBuf::from(&root);
-        let protected = write_protected_root(&self.home, &root_path);
-        let write_root = WriteGrant::restore(&root_path, &protected, &identity)?;
+        let canonical_root =
+            asl_policy::paths::canonicalize_existing_local_path(&root_path)?;
+        let protected = write_protected_root(&self.home, &canonical_root);
+        let write_root = WriteGrant::restore(&canonical_root, &protected, &identity)?;
         let resource_key = ResourceKey(random_id());
         let relative_name = format!("{}.json", hex::encode(resource_key.0.0));
         let mut output = write_root.create_new(Path::new(&relative_name))?;

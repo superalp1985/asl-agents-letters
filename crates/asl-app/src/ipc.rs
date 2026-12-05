@@ -3,7 +3,7 @@ use std::io::{Read, Write};
 
 use asl_net::{
     address_policy::AddressPolicy,
-    codec::{BulkOperation, BulkRequest, BulkResponse, BulkStatus},
+    codec::{BlobRequest, BlobResponse, BulkOperation, BulkRequest, BulkResponse, BulkStatus},
     dht::{MAX_DHT_PROVIDER_ADDRESSES, MAX_DHT_VALUE_BYTES},
     relay::MAX_RELAY_ENDPOINT_BYTES,
     transport::{
@@ -48,6 +48,7 @@ pub const MAX_IPC_EXTRACTOR_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_IPC_IDENTITY_PROOF_FRAME_BYTES: usize = MAX_EXTENDED_FRAME_BYTES;
 pub const MAX_IPC_PAIRING_FRAME_BYTES: usize = MAX_PAIRING_FRAME_BYTES;
 pub const MAX_IPC_BULK_PAYLOAD_BYTES: usize = MAX_MANIFEST_LEN;
+const MAX_IPC_BLOB_BYTES: usize = asl_net::codec::MAX_BLOB_CHUNK_BYTES + 128;
 const MAX_IPC_GROUP_FRAME_BYTES: usize = MAX_EXTENDED_FRAME_BYTES;
 const MAX_IPC_DHT_PROVIDER_CANDIDATES: usize = 20;
 const MAX_IPC_DHT_PROVIDER_ADDRESS_BYTES: usize = 512;
@@ -71,7 +72,7 @@ impl IpcRole {
                 Self::Core,
                 Self::Net | Self::Worker | Self::Extractor,
                 2 | 4
-            ) | (Self::Core, Self::Net, 14 | 15 | 17 | 18 | 24 | 25 | 28 | 29 | 33 | 40 | 44 | 48 | 49 | 54..=62 | 64..=71 | 74..=76)
+            ) | (Self::Core, Self::Net, 14 | 15 | 17 | 18 | 24 | 25 | 28 | 29 | 33 | 40 | 44 | 48 | 49 | 54..=62 | 64..=71 | 74..=79)
                 | (Self::Core, Self::Net, 34 | 35 | 43)
                 | (Self::Core, Self::Net, 32)
                 | (Self::Core, Self::Net, 50..=51)
@@ -85,7 +86,7 @@ impl IpcRole {
                 | (Self::Net, Self::Core, 10..=13)
                 | (Self::Net, Self::Core, 16 | 19..=23 | 26..=27 | 30..=31)
                 | (Self::Net, Self::Core, 36..=39 | 45..=47)
-                | (Self::Net, Self::Core, 52..=53 | 63 | 68 | 72..=73)
+                | (Self::Net, Self::Core, 52..=53 | 63 | 68 | 72..=73 | 80)
                 | (Self::Worker | Self::Extractor, Self::Core, 7)
                 | (Self::Worker, Self::Core, 8)
                 | (Self::Extractor, Self::Core, 42)
@@ -260,6 +261,11 @@ pub enum IpcMessage {
         kind: TransportKind,
         address: SocketAddr,
     },
+    ListenLan {
+        operation_id: [u8; 16],
+        kind: TransportKind,
+        port: u16,
+    },
     Dial {
         operation_id: [u8; 16],
         kind: TransportKind,
@@ -374,6 +380,11 @@ pub enum IpcMessage {
     CancelContactPolicy {
         operation_id: [u8; 16],
         receipt_id: [u8; 16],
+    },
+    SetPeerBlocked {
+        operation_id: [u8; 16],
+        peer_id: PeerId,
+        blocked: bool,
     },
     LookupProfile {
         operation_id: [u8; 16],
@@ -498,6 +509,14 @@ pub enum IpcMessage {
         propagation_source: PeerId,
         message_id: [u8; 32],
         payload: Vec<u8>,
+    },
+    RequestBlob {
+        address: Vec<u8>,
+        request: BlobRequest,
+    },
+    BlobResponse {
+        peer_id: PeerId,
+        response: BlobResponse,
     },
 }
 
@@ -837,6 +856,19 @@ fn encode_message(message: &IpcMessage) -> Result<(u8, Vec<u8>), AslError> {
             body.push(transport_kind_code(*kind));
             append_socket_addr(&mut body, *address)?;
             17
+        }
+        IpcMessage::ListenLan {
+            operation_id,
+            kind,
+            port,
+        } => {
+            if *operation_id == [0; 16] {
+                return Err(AslError::InvalidMessage);
+            }
+            body.extend_from_slice(operation_id);
+            body.push(transport_kind_code(*kind));
+            body.extend_from_slice(&port.to_be_bytes());
+            78
         }
         IpcMessage::Dial {
             operation_id,
@@ -1374,6 +1406,24 @@ fn encode_message(message: &IpcMessage) -> Result<(u8, Vec<u8>), AslError> {
             body.extend_from_slice(receipt_id);
             76
         }
+        IpcMessage::SetPeerBlocked {
+            operation_id,
+            peer_id,
+            blocked,
+        } => {
+            if *operation_id == [0; 16] || peer_id.as_bytes().is_empty() {
+                return Err(AslError::InvalidMessage);
+            }
+            body.extend_from_slice(operation_id);
+            body.extend_from_slice(
+                &u16::try_from(peer_id.as_bytes().len())
+                    .map_err(|_| AslError::InvalidMessage)?
+                    .to_be_bytes(),
+            );
+            body.extend_from_slice(peer_id.as_bytes());
+            body.push(u8::from(*blocked));
+            77
+        }
         IpcMessage::DhtProviders {
             lookup_id,
             status,
@@ -1498,6 +1548,37 @@ fn encode_message(message: &IpcMessage) -> Result<(u8, Vec<u8>), AslError> {
             );
             body.extend_from_slice(payload);
             63
+        }
+        IpcMessage::RequestBlob { address, request } => {
+            if address.is_empty() || address.len() > MAX_RELAY_ENDPOINT_BYTES {
+                return Err(AslError::InvalidMessage);
+            }
+            let request_bytes = request.encode_ipc().map_err(|_| AslError::InvalidMessage)?;
+            body.extend_from_slice(
+                &u16::try_from(address.len())
+                    .map_err(|_| AslError::InvalidMessage)?
+                    .to_be_bytes(),
+            );
+            body.extend_from_slice(address);
+            append_length_prefixed(&mut body, &request_bytes)?;
+            79
+        }
+        IpcMessage::BlobResponse { peer_id, response } => {
+            let peer = peer_id.as_bytes();
+            if peer.is_empty() || peer.len() > 128 {
+                return Err(AslError::InvalidMessage);
+            }
+            let response_bytes = response
+                .encode_ipc()
+                .map_err(|_| AslError::InvalidMessage)?;
+            body.extend_from_slice(
+                &u16::try_from(peer.len())
+                    .map_err(|_| AslError::InvalidMessage)?
+                    .to_be_bytes(),
+            );
+            body.extend_from_slice(peer);
+            append_length_prefixed(&mut body, &response_bytes)?;
+            80
         }
     };
     if HEADER_BYTES + body.len() > MAX_IPC_FRAME_BYTES {
@@ -1669,6 +1750,11 @@ fn decode_message(kind: u8, body: &[u8]) -> Result<IpcMessage, AslError> {
                 address,
             })
         }
+        78 if body.len() == 19 && body[..16] != [0; 16] => Ok(IpcMessage::ListenLan {
+            operation_id: body[..16].try_into().unwrap(),
+            kind: decode_transport_kind(body[16])?,
+            port: u16::from_be_bytes(body[17..19].try_into().unwrap()),
+        }),
         18 if body.len() >= 26 => {
             let kind = decode_transport_kind(body[16])?;
             let (address, address_length) = decode_socket_addr(&body[17..])?;
@@ -1978,6 +2064,23 @@ fn decode_message(kind: u8, body: &[u8]) -> Result<IpcMessage, AslError> {
                 receipt_id: body[16..].try_into().unwrap(),
             })
         }
+        77 if body.len() >= 20 && body[..16] != [0; 16] => {
+            let peer_len = u16::from_be_bytes(body[16..18].try_into().unwrap()) as usize;
+            if peer_len == 0 || peer_len > 128 || body.len() != 19 + peer_len {
+                return Err(AslError::InvalidMessage);
+            }
+            let blocked = match body[18 + peer_len] {
+                0 => false,
+                1 => true,
+                _ => return Err(AslError::InvalidMessage),
+            };
+            Ok(IpcMessage::SetPeerBlocked {
+                operation_id: body[..16].try_into().unwrap(),
+                peer_id: PeerId::from_bytes(body[18..18 + peer_len].to_vec())
+                    .map_err(|_| AslError::InvalidMessage)?,
+                blocked,
+            })
+        }
         59 if body.len() == 48 && body[..16] != [0; 16] => Ok(IpcMessage::LookupProfile {
             operation_id: body[..16].try_into().unwrap(),
             agent: AgentId(body[16..].try_into().unwrap()),
@@ -2115,6 +2218,41 @@ fn decode_message(kind: u8, body: &[u8]) -> Result<IpcMessage, AslError> {
                     .map_err(|_| AslError::InvalidMessage)?,
                 message_id: body[peer_end..payload_offset].try_into().unwrap(),
                 payload: body[payload_offset + 2..].to_vec(),
+            })
+        }
+        79 if body.len() >= 2 => {
+            let address_len = u16::from_be_bytes(body[..2].try_into().unwrap()) as usize;
+            let address_end = 2_usize
+                .checked_add(address_len)
+                .filter(|end| *end < body.len())
+                .ok_or(AslError::InvalidMessage)?;
+            if address_len == 0 || address_len > MAX_RELAY_ENDPOINT_BYTES {
+                return Err(AslError::InvalidMessage);
+            }
+            let request_bytes = decode_length_prefixed(&body[address_end..], MAX_IPC_BLOB_BYTES)?;
+            Ok(IpcMessage::RequestBlob {
+                address: body[2..address_end].to_vec(),
+                request: BlobRequest::decode_ipc(request_bytes)
+                    .map_err(|_| AslError::InvalidMessage)?,
+            })
+        }
+        80 if body.len() >= 2 => {
+            let peer_len = u16::from_be_bytes(body[..2].try_into().unwrap()) as usize;
+            let peer_end = 2_usize
+                .checked_add(peer_len)
+                .filter(|end| *end < body.len())
+                .ok_or(AslError::InvalidMessage)?;
+            if peer_len == 0 || peer_len > 128 {
+                return Err(AslError::InvalidMessage);
+            }
+            Ok(IpcMessage::BlobResponse {
+                peer_id: PeerId::from_bytes(body[2..peer_end].to_vec())
+                    .map_err(|_| AslError::InvalidMessage)?,
+                response: BlobResponse::decode_ipc(decode_length_prefixed(
+                    &body[peer_end..],
+                    MAX_IPC_BLOB_BYTES,
+                )?)
+                .map_err(|_| AslError::InvalidMessage)?,
             })
         }
         22 if body.len() >= 36 => Ok(IpcMessage::ControlRequested {
@@ -2625,6 +2763,7 @@ fn max_body_bytes(kind: u8) -> Option<usize> {
         13 | 14 => 16 + 4 + MAX_IPC_IDENTITY_PROOF_FRAME_BYTES,
         16 => 2 + 128,
         17 => 16 + 1 + 19,
+        78 => 19,
         18 => 16 + 1 + 19 + 2 + 128,
         19 => 16,
         20 => 17,
@@ -2668,6 +2807,9 @@ fn max_body_bytes(kind: u8) -> Option<usize> {
         71 => 32,
         72 => 4 + MAX_REACHABILITY_ADDRESS_BYTES,
         73 => 2 + 128 + 1 + 2 + 128 + 3,
+        77 => 19 + 128,
+        79 => 2 + MAX_RELAY_ENDPOINT_BYTES + 4 + MAX_IPC_BLOB_BYTES,
+        80 => 2 + 128 + 4 + MAX_IPC_BLOB_BYTES,
         45 => 18 + MAX_IPC_DHT_PROVIDER_CANDIDATES * (2 + 128 + 1 + 2 + 19 + 1),
         46 | 48 => 32 + 4 + MAX_IPC_PAIRING_FRAME_BYTES,
         47 => 32 + 8 + 2 * MAX_IPC_PAIRING_FRAME_BYTES,
@@ -3028,6 +3170,23 @@ mod tests {
     }
 
     #[test]
+    fn offline_blob_request_ipc_roundtrips() {
+        let message = IpcMessage::RequestBlob {
+            address: b"/ip4/127.0.0.1/tcp/4001/p2p/local-test".to_vec(),
+            request: BlobRequest {
+                operation: asl_net::codec::BlobOperation::Store,
+                request_id: asl_types::ids::Id128([30; 16]),
+                blob_id: [31; 32],
+                chunk_index: 2,
+                expires_at_ms: 2_000_000,
+                payload: vec![0xa5; 2048],
+            },
+        };
+        let (kind, body) = encode_message(&message).unwrap();
+        assert_eq!(decode_message(kind, &body).unwrap(), message);
+    }
+
+    #[test]
     fn fixed_messages_round_trip_with_role_and_sequence_binding() {
         let pair_invite = PairingInvite {
             invite_id: asl_types::ids::Id128([40; 16]),
@@ -3088,6 +3247,11 @@ mod tests {
                 kind: TransportKind::Tcp,
                 address: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
             },
+            IpcMessage::ListenLan {
+                operation_id: [9; 16],
+                kind: TransportKind::Quic,
+                port: 4_002,
+            },
             IpcMessage::Dial {
                 operation_id: [11; 16],
                 kind: TransportKind::Quic,
@@ -3108,6 +3272,30 @@ mod tests {
             IpcMessage::DialViaRelays {
                 operation_id: [28; 16],
                 peer_id: DeviceIdentity::generate().unwrap().peer_id(),
+            },
+            IpcMessage::SetPeerBlocked {
+                operation_id: [29; 16],
+                peer_id: DeviceIdentity::generate().unwrap().peer_id(),
+                blocked: true,
+            },
+            IpcMessage::RequestBlob {
+                address: b"/ip4/127.0.0.1/tcp/4001/p2p/local-test".to_vec(),
+                request: BlobRequest {
+                    operation: asl_net::codec::BlobOperation::Store,
+                    request_id: asl_types::ids::Id128([30; 16]),
+                    blob_id: [31; 32],
+                    chunk_index: 2,
+                    expires_at_ms: 2_000_000,
+                    payload: vec![0xa5; 2048],
+                },
+            },
+            IpcMessage::BlobResponse {
+                peer_id: DeviceIdentity::generate().unwrap().peer_id(),
+                response: BlobResponse {
+                    request_id: asl_types::ids::Id128([30; 16]),
+                    status: asl_net::codec::BlobStatus::Stored,
+                    payload: Vec::new(),
+                },
             },
             IpcMessage::OperationAccepted {
                 operation_id: [10; 16],
@@ -3414,6 +3602,7 @@ mod tests {
                 IpcMessage::Shutdown
                 | IpcMessage::Ping { .. }
                 | IpcMessage::Listen { .. }
+                | IpcMessage::ListenLan { .. }
                 | IpcMessage::Dial { .. }
                 | IpcMessage::CloseConnection { .. }
                 | IpcMessage::SendControl { .. }
@@ -3439,6 +3628,7 @@ mod tests {
                 | IpcMessage::GossipSubscribe { .. }
                 | IpcMessage::GossipUnsubscribe { .. }
                 | IpcMessage::GossipPublish { .. } => (IpcRole::Core, IpcRole::Net),
+                IpcMessage::RequestBlob { .. } => (IpcRole::Core, IpcRole::Net),
                 IpcMessage::ReserveRelay { .. } | IpcMessage::DialViaRelays { .. } => {
                     (IpcRole::Core, IpcRole::Net)
                 }
@@ -3453,6 +3643,7 @@ mod tests {
                 | IpcMessage::PeerDisconnected { .. }
                 | IpcMessage::IdentityProofRequested { .. }
                 | IpcMessage::IdentityProofReceived { .. } => (IpcRole::Net, IpcRole::Core),
+                IpcMessage::BlobResponse { .. } => (IpcRole::Net, IpcRole::Core),
                 IpcMessage::RequestIdentityProof { .. }
                 | IpcMessage::ReplyIdentityProof { .. }
                 | IpcMessage::RequestPairing { .. }
@@ -3462,7 +3653,8 @@ mod tests {
                 | IpcMessage::CancelDirectory { .. }
                 | IpcMessage::PrepareContactPolicy { .. }
                 | IpcMessage::PublishContactPolicy { .. }
-                | IpcMessage::CancelContactPolicy { .. } => (IpcRole::Core, IpcRole::Net),
+                | IpcMessage::CancelContactPolicy { .. }
+                | IpcMessage::SetPeerBlocked { .. } => (IpcRole::Core, IpcRole::Net),
             };
             let bytes = encode_frame(sender, receiver, 7, &message)
                 .unwrap_or_else(|error| panic!("failed to encode {message:?}: {error:?}"));

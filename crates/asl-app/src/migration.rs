@@ -140,7 +140,7 @@ pub fn import_new(
     WriteGrant::filename(filename)?;
     require_local_path(parent)?;
     require_absent(destination)?;
-    require_local_path(source)?;
+    require_local_file(source)?;
     let file = File::open(source)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.len() > MAX_CIPHERTEXT_BYTES {
@@ -690,6 +690,17 @@ fn require_local_path(path: &Path) -> Result<(), AslError> {
     }
     validate_storage_root(path)?;
     validate_existing_components(path)
+}
+
+fn require_local_file(path: &Path) -> Result<(), AslError> {
+    let parent = path.parent().ok_or(AslError::InvalidStorageRoot)?;
+    require_local_path(parent)?;
+    validate_existing_components(path)?;
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        return Err(AslError::InvalidStorageRoot);
+    }
+    Ok(())
 }
 
 fn require_absent(path: &Path) -> Result<(), AslError> {

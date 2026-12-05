@@ -50,6 +50,7 @@ rpassword = "=7.5.4"
 tempfile = "=3.27.0"
 rmcp.workspace = true
 snow = "=0.10.0"
+ttf-parser = "=0.25.1"
 
 [dev-dependencies]
 asl-policy = { path = "../asl-policy", features = ["appcontainer-loopback-fixture"] }

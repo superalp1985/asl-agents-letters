@@ -60,6 +60,16 @@ sudo systemctl status asl-infra
 
 服务以无登录权限的 `asl-infra` 用户运行，状态目录只对该用户和组可写。身份文件位于状态目录内，不得复制进共享打包目录或提交到仓库。
 
+要作为离线文件存储节点，在配置中加入 `[blob_store]`，设置容量和保留期限。节点只保存客户端加密后的 manifest/data 分块；此配置启用前，应先确认状态盘有足够空间：
+
+```toml
+[blob_store]
+byte_quota = 10737418240
+ttl_seconds = 604800
+```
+
+若把自愿存储节点写入可选签名 seed，该节点须同时标记 `relay` 和 `storage`，因为 `asl-infra` 在 Relay v2 上提供密文 blob 服务。客户端公网发现和在线传文件不要求这类节点。客户端仅在至少一个配置的存储节点确认每个密文块已保存后，才把 Offer 标记为离线可取。
+
 ## 发布签名
 
 `SHA256SUMS` 只检查包内完整性，不证明发布者身份。正式发布还必须提供独立 Ed25519 发布密钥的 detached signature、原始 32 字节公钥或 PEM 公钥，并在下载后先核验签名再执行 `install.sh`。
@@ -99,7 +109,7 @@ sudo /usr/local/libexec/asl-infra/rollback.sh
 
 ## 审计与卸载
 
-`THIRD-PARTY.txt` 列出运行时依赖和许可证；`sbom.cdx.json` 是 CycloneDX 1.6 SBOM；`MPL-SOURCES.zip` 保存需要提供源码的 MPL 组件原始 crate。`BUILD-INFO.json` 记录版本、Git 提交、目标平台和可复现的 source date。
+`THIRD-PARTY.txt` 列出运行时依赖和许可证；`sbom.cdx.json` 是 CycloneDX 1.6 SBOM；`MPL-SOURCES.zip` 保存需要提供源码的 MPL 组件原始 crate。`BUILD-INFO.json` 记录版本、Git 提交、目标平台、可复现的 source date，以及 `source_dirty` 状态。dirty-source 包只用于本地网络部署测试，不应作为正式发行包。
 
 正式构建可显式设置 `SOURCE_DATE_EPOCH` 和 `ASL_INFRA_TARGET`。目标只接受 x86_64/aarch64 Linux triple；包名架构、构建目标和 `BUILD-INFO.json` 必须一致。tar/gzip、MPL ZIP 和散列清单使用固定时间与路径顺序。
 
@@ -123,8 +133,29 @@ system libraries online. A tar.gz built with `--apt-deps-dir` also carries the
 matching Ubuntu `.deb` dependency closure and can install without an APT
 source. Users do not install Rust or Cargo.
 
-`scripts/package-linux-infra.sh` remains the separate repairable relay package.
-The rest of this document describes that infrastructure package.
+A clean client build does not require ASL-operated bootstrap, relay, or storage
+servers, and does not require signed ASL seeds. Public discovery uses the
+general Mainline DHT. Direct connections use public listeners or router port
+mapping when PCP, UPnP, or NAT-PMP is available. Signed ASL seeds are optional
+network overrides. Blockchain-verified communication still needs
+`network-identity-v1.json` and `identity-onboarding-v1.json` for a real public
+registry, chain RPC trust configuration, and an authorized submission policy.
+Pass those chain assets with `--network-identity-config` and
+`--identity-onboarding-config`; the Core validates them offline. A package
+signature authenticates supplied configuration but does not prove the
+registry is deployed or its RPC endpoints are reachable.
+
+The client archive contract is version 2 because it adds the signed network
+and chain-identity asset set. Existing tar-package updaters with the previous
+archive contract cannot validate these new members; use the package manager
+for `.deb` upgrades or reinstall a v2 tar package while preserving the existing
+ASL data directory. Profile schema and protected identity formats are
+unchanged.
+
+`scripts/package-linux-infra.sh` builds optional, replaceable relay and
+encrypted-storage infrastructure for operators who choose to contribute
+capacity. Clients do not require this package or an ASL-operated server.
+The rest of this document describes that optional infrastructure package.
 
 This package contains only replaceable bootstrap/relay infrastructure. It does
 not contain a desktop Agent, user identity key, directory grant, or model

@@ -153,6 +153,27 @@ pub struct VerifiedIdentity {
 }
 
 impl VerifiedIdentity {
+    pub(crate) fn tofu(agent_id: AgentId, state: RegistryStateV1) -> Self {
+        Self {
+            agent_id,
+            deployment: RegistryDeploymentV1 {
+                version: 1,
+                chain_id: 0,
+                address: [0; 20],
+                runtime_code_hash: [0; 32],
+            },
+            finalized: FinalizedExecution {
+                chain_id: 0,
+                beacon_slot: 0,
+                block_number: 0,
+                block_hash: [0; 32],
+                state_root: [0; 32],
+                timestamp_secs: 0,
+            },
+            state,
+        }
+    }
+
     pub fn agent_id(&self) -> AgentId {
         self.agent_id
     }

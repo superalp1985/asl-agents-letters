@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "profile_id": "ethereum-mainnet",
+  "chain_id": 1,
+  "genesis_time_secs": 1606824023,
+  "genesis_validators_root": "0x4b363db94e286120d76eb905340fdd4e54bfe9f06bf33ff6cf5ad27f511bfe95",
+  "seconds_per_slot": 12,
+  "forks": {
+    "genesis": { "epoch": 0, "version": "0x00000000" },
+    "altair": { "epoch": 74240, "version": "0x01000000" },
+    "bellatrix": { "epoch": 144896, "version": "0x02000000" },
+    "capella": { "epoch": 194048, "version": "0x03000000" },
+    "deneb": { "epoch": 269568, "version": "0x04000000" },
+    "electra": { "epoch": 364032, "version": "0x05000000" },
+    "fulu": { "epoch": 411392, "version": "0x06000000" },
+    "gloas": { "epoch": 18446744073709551615, "version": "0x07000000" }
+  },
+  "unsupported_forks": {
+    "HEZE_FORK_EPOCH": 18446744073709551615,
+    "EIP8321_FORK_EPOCH": 18446744073709551615,
+    "EIP8198_FORK_EPOCH": 18446744073709551615
+  },
+  "beacon_endpoints": [
+    "https://ethereum-beacon-api.publicnode.com",
+    "https://lodestar-mainnet.chainsafe.io"
+  ],
+  "execution_endpoints": [
+    "https://eth.nodely.dev",
+    "https://ethereum-rpc.publicnode.com"
+  ],
+  "max_checkpoint_age_secs": 1209600,
+  "max_finality_age_secs": 1800
+}

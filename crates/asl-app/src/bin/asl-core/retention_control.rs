@@ -17,6 +17,6 @@ pub(super) fn set_days(kind: &OsStr, days: &OsStr) -> Result<(), AslError> {
         .ok_or(AslError::InvalidMessage)?;
     let home = PathBuf::from(env::var_os("ASL_HOME").ok_or(AslError::InvalidStorageRoot)?);
     let paths = AppPaths::open_existing(&home)?;
-    let _pin = PinnedHome::open(&home)?;
+    let _pin = PinnedHome::open(paths.dos_root())?;
     apply(&mut open_store(&paths.state().join("asl.sqlite3"))?, days)
 }

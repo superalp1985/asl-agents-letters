@@ -20,6 +20,7 @@ impl Task {
         let inbox_grant = inbox.ok_or(ErrorCode::PolicyDenied)?;
         let content_id = first.offer.content_id;
         let size = first.offer.file_size;
+        let offline_blob_reference = first.offer.offline_blob_reference.clone();
         // One content-addressed destination per query. A retry can change
         // argument order, but not the set the download was submitted with.
         if let Some(index) = self
@@ -53,6 +54,7 @@ impl Task {
         let ticket = port
             .submit(DownloadJob::Fetch(Box::new(DownloadSelection {
                 content_id,
+                expected_file_size: size,
                 inbox_grant,
                 filename: format!("asl-{}.bin", hex::encode(content_id.0)),
                 sources,
@@ -60,6 +62,7 @@ impl Task {
                 group_logical_id: None,
                 group_source_room_id: None,
                 context_ref: None,
+                offline_blob_reference,
             })))
             .map_err(error_code)?;
         Ok(self.downloads.push_mut(Download {

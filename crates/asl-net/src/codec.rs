@@ -8,8 +8,13 @@ use asl_types::protocol::{
     decode_frame, encode_control, encode_frame,
 };
 
+mod blob;
 mod bulk;
 mod group;
+pub use blob::{
+    BLOB_PROTOCOL, BlobCodec, BlobOperation, BlobRequest, BlobResponse, BlobStatus,
+    MAX_BLOB_CHUNK_BYTES,
+};
 pub use bulk::{BULK_PROTOCOL, BulkCodec, BulkOperation, BulkRequest, BulkResponse, BulkStatus};
 pub use group::{GROUP_PROTOCOL, GroupCodec};
 pub(crate) use group::{GroupStreamCodec, TimedGroupEnvelope};

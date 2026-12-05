@@ -79,6 +79,7 @@ fn diagnostics_cli_exports_only_the_local_summary_and_never_replaces_an_output()
                 "negotiating_routes": 0,
                 "failed_routes": 0,
                 "last_route_failure": null,
+                "discovered_peers": [],
                 "observed_at_ms": report["last_network_report"]["observed_at_ms"]
             },
             "counts": {

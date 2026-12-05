@@ -45,6 +45,7 @@ pub struct DownloadSource {
 #[derive(Debug)]
 pub struct DownloadSelection {
     pub content_id: Hash32,
+    pub expected_file_size: u64,
     pub inbox_grant: Id128,
     pub filename: String,
     pub sources: Vec<DownloadSource>,
@@ -52,6 +53,7 @@ pub struct DownloadSelection {
     pub group_logical_id: Option<Hash32>,
     pub group_source_room_id: Option<Hash32>,
     pub context_ref: Option<asl_types::protocol::SemanticContextRef>,
+    pub offline_blob_reference: Option<asl_types::protocol::OfflineBlobReference>,
 }
 
 #[derive(Debug)]
@@ -179,9 +181,19 @@ pub(crate) enum WorkerRequest {
         connection_id: [u8; 16],
         request: BulkRequest,
     },
+    OfflineBlob {
+        provider: asl_types::protocol::OfflineBlobProvider,
+        request: asl_net::codec::BlobRequest,
+    },
 }
 
-type Receipt = Result<Option<[u8; 16]>, AslError>;
+#[derive(Debug)]
+pub(crate) enum WorkerReply {
+    Connection(Option<[u8; 16]>),
+    Blob(asl_net::codec::BlobResponse),
+}
+
+type Receipt = Result<WorkerReply, AslError>;
 type Outbound = (WorkerRequest, SyncSender<Receipt>);
 type RequestKey = (Id128, bool); // true for Fetch, false for bulk
 
@@ -230,19 +242,31 @@ impl DownloadBridge {
         let Some(Ok((request, reply))) = self.outgoing.as_ref().map(Receiver::try_recv) else {
             return;
         };
-        let (key, timeout) = match &request {
-            WorkerRequest::Fetch { request, .. } => ((request.message_id, true), FETCH_TIMEOUT_MS),
-            WorkerRequest::Bulk { request, .. } => ((request.request_id, false), BULK_TIMEOUT_MS),
+        let key_timeout = match &request {
+            WorkerRequest::Fetch { request, .. } => {
+                Some(((request.message_id, true), FETCH_TIMEOUT_MS))
+            }
+            WorkerRequest::Bulk { request, .. } => {
+                Some(((request.request_id, false), BULK_TIMEOUT_MS))
+            }
+            WorkerRequest::OfflineBlob { .. } => None,
         };
-        let result = if self.tracked.len() >= TRACKED_REQUESTS || self.tracked.contains_key(&key) {
-            Ok(None)
-        } else {
-            send(request)
+        let result = match key_timeout {
+            Some((key, _timeout))
+                if self.tracked.len() >= TRACKED_REQUESTS || self.tracked.contains_key(&key) =>
+            {
+                Ok(WorkerReply::Connection(None))
+            }
+            Some((key, timeout)) => {
+                let result = send(request);
+                if let Ok(WorkerReply::Connection(Some(connection))) = &result {
+                    self.tracked
+                        .insert(key, (*connection, now.saturating_add(timeout)));
+                }
+                result
+            }
+            None => send(request),
         };
-        if let Ok(Some(connection)) = result {
-            self.tracked
-                .insert(key, (connection, now.saturating_add(timeout)));
-        }
         let _ = reply.try_send(result);
     }
 

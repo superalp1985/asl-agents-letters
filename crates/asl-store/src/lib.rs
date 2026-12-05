@@ -19,6 +19,7 @@ pub mod contact_policy;
 pub mod conversation;
 pub mod dashboard;
 pub mod dht_cache;
+pub mod direct_messages;
 pub mod diagnostics;
 pub mod evidence;
 pub mod group_access;
@@ -42,8 +43,9 @@ pub mod search;
 pub mod semantic_context;
 mod transfer_peers;
 pub mod transfers;
+pub mod tofu;
 
-const SCHEMA_VERSION: i64 = 50;
+const SCHEMA_VERSION: i64 = 54;
 const SCHEMA_V1: &str = include_str!("../../../specs/schema-v1.sql");
 const SCHEMA_V2: &str = include_str!("../../../specs/schema-v2.sql");
 const SCHEMA_V3: &str = include_str!("../../../specs/schema-v3.sql");
@@ -94,6 +96,10 @@ const SCHEMA_V47: &str = include_str!("../../../specs/schema-v47.sql");
 const SCHEMA_V48: &str = include_str!("../../../specs/schema-v48.sql");
 const SCHEMA_V49: &str = include_str!("../../../specs/schema-v49.sql");
 const SCHEMA_V50: &str = include_str!("../../../specs/schema-v50.sql");
+const SCHEMA_V51: &str = include_str!("../../../specs/schema-v51.sql");
+const SCHEMA_V52: &str = include_str!("../../../specs/schema-v52.sql");
+const SCHEMA_V53: &str = include_str!("../../../specs/schema-v53.sql");
+const SCHEMA_V54: &str = include_str!("../../../specs/schema-v54.sql");
 
 pub struct Store {
     connection: Connection,
@@ -367,6 +373,18 @@ pub fn open_store(path: &Path) -> Result<Store, AslError> {
         if version < 50 {
             apply_migration_in_transaction(&transaction, SCHEMA_V50, 50, now)?;
         }
+        if version < 51 {
+            apply_migration_in_transaction(&transaction, SCHEMA_V51, 51, now)?;
+        }
+        if version < 52 {
+            apply_migration_in_transaction(&transaction, SCHEMA_V52, 52, now)?;
+        }
+        if version < 53 {
+            apply_migration_in_transaction(&transaction, SCHEMA_V53, 53, now)?;
+        }
+        if version < 54 {
+            apply_migration_in_transaction(&transaction, SCHEMA_V54, 54, now)?;
+        }
         validate_existing_schema(&transaction)?;
         transaction.commit().map_err(database_error)?;
     }
@@ -473,9 +491,15 @@ fn apply_migration_in_transaction(
             "TEXT CHECK(target_peer_id IS NULL OR length(target_peer_id) BETWEEN 1 AND 128)",
         )?;
     }
-    transaction
-        .execute_batch(migration_sql)
-        .map_err(database_error)?;
+    if version == 51 && table_has_column(transaction, "transfer_consents", "offline_blob_reference")?
+    {
+        // Older fixtures can retain the column while dropping the migration
+        // ledger row. Treat that state as an already-applied migration.
+    } else {
+        transaction
+            .execute_batch(migration_sql)
+            .map_err(database_error)?;
+    }
     transaction
         .execute(
             "INSERT INTO schema_migrations(version, applied_at_ms) VALUES (?1, ?2)",
@@ -483,6 +507,25 @@ fn apply_migration_in_transaction(
         )
         .map_err(database_error)?;
     Ok(())
+}
+
+fn table_has_column(
+    transaction: &Transaction<'_>,
+    table: &str,
+    column: &str,
+) -> Result<bool, AslError> {
+    let mut statement = transaction
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(database_error)?;
+    let rows = statement
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(database_error)?;
+    for row in rows {
+        if row.map_err(database_error)? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn ensure_v50_outbox_column(

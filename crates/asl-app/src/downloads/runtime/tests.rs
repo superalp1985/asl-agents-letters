@@ -58,6 +58,7 @@ impl Harness {
         self.port
             .submit(DownloadJob::Fetch(Box::new(DownloadSelection {
                 content_id: self.source.content_id,
+                expected_file_size: self.source.manifest.file_size,
                 inbox_grant: grant,
                 filename: "received.bin".into(),
                 sources,
@@ -65,6 +66,7 @@ impl Harness {
                 group_logical_id: None,
                 group_source_room_id: None,
                 context_ref: None,
+                offline_blob_reference: None,
             })))
             .unwrap()
     }
@@ -84,9 +86,10 @@ impl Harness {
                     assert_eq!(Some(*connection_id), self.connection);
                     *connection_id
                 }
+                WorkerRequest::OfflineBlob { .. } => return Err(AslError::NotFound),
             };
             self.route.try_send(request).unwrap();
-            Ok(Some(connection))
+            Ok(WorkerReply::Connection(Some(connection)))
         });
     }
 
@@ -383,6 +386,7 @@ fn download_port_is_bounded_and_rejects_non_filename_destinations() {
     let make = |filename: &str| {
         DownloadJob::Fetch(Box::new(DownloadSelection {
             content_id: Hash32([1; 32]),
+            expected_file_size: 1,
             inbox_grant: Id128([2; 16]),
             filename: filename.into(),
             sources: vec![DownloadSource {
@@ -395,6 +399,7 @@ fn download_port_is_bounded_and_rejects_non_filename_destinations() {
             group_logical_id: None,
             group_source_room_id: None,
             context_ref: None,
+            offline_blob_reference: None,
         }))
     };
     assert!(port.submit(make("outside/item.bin")).is_err());

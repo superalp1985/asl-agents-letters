@@ -37,6 +37,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let config = InfrastructureConfigV1::load(Path::new(&config_path))?;
     let identity = load_or_create_relay_identity(&config)?;
     let mut server = RelayServer::new(identity, config.relay_limits())?;
+    if let Some(blob_store) = &config.blob_store {
+        server.enable_blob_store(
+            config.blob_store_path(),
+            blob_store.byte_quota,
+            std::time::Duration::from_secs(blob_store.ttl_seconds),
+        )?;
+    }
     for (kind, address) in config.external_addresses()? {
         server.add_external_address(kind, address)?;
     }

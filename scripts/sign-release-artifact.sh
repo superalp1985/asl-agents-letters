@@ -12,8 +12,8 @@ private_key="$1"
 artifact="$2"
 domain="${3:-ASL-RELEASE-v1}"
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-if [[ ! "$domain" =~ ^[A-Z0-9._-]{1,64}$ ]]; then
-  printf 'The release signature domain must be 1-64 uppercase portable characters.\n' >&2
+if [[ ! "$domain" =~ ^[A-Za-z0-9._-]{1,64}$ ]]; then
+  printf 'The release signature domain must be 1-64 portable ASCII letters, digits, dots, underscores or hyphens.\n' >&2
   exit 2
 fi
 

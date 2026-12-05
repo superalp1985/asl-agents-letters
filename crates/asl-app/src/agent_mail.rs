@@ -60,6 +60,26 @@ pub(crate) enum MailCommand {
     ContactStatus {
         reply: oneshot::Sender<Result<Value, AslError>>,
     },
+    SendDirectMessage {
+        agent: AgentId,
+        text: String,
+        reply: oneshot::Sender<Result<Value, AslError>>,
+    },
+    SendDirectFile {
+        agent: AgentId,
+        content_id: Hash32,
+        media_kind: asl_types::protocol::MediaKind,
+        reply: oneshot::Sender<Result<Value, AslError>>,
+    },
+    AuthorizeInbox {
+        path: std::path::PathBuf,
+        max_bytes: u64,
+        reply: oneshot::Sender<Result<Id128, AslError>>,
+    },
+    DirectMessageInbox {
+        limit: usize,
+        reply: oneshot::Sender<Result<Value, AslError>>,
+    },
     ActHistorySearch {
         query: String,
         limit: u32,
@@ -200,6 +220,52 @@ impl MailPort {
     pub(crate) async fn contact_status(&self) -> Result<Value, AslError> {
         let (reply, result) = oneshot::channel();
         self.submit(MailCommand::ContactStatus { reply })?;
+        result.await.map_err(|_| AslError::SandboxUnavailable)?
+    }
+
+    pub(crate) async fn send_direct_message(
+        &self,
+        agent: AgentId,
+        text: String,
+    ) -> Result<Value, AslError> {
+        let (reply, result) = oneshot::channel();
+        self.submit(MailCommand::SendDirectMessage { agent, text, reply })?;
+        result.await.map_err(|_| AslError::SandboxUnavailable)?
+    }
+
+    pub(crate) async fn direct_message_inbox(&self, limit: usize) -> Result<Value, AslError> {
+        let (reply, result) = oneshot::channel();
+        self.submit(MailCommand::DirectMessageInbox { limit, reply })?;
+        result.await.map_err(|_| AslError::SandboxUnavailable)?
+    }
+
+    pub(crate) async fn send_direct_file(
+        &self,
+        agent: AgentId,
+        content_id: Hash32,
+        media_kind: asl_types::protocol::MediaKind,
+    ) -> Result<Value, AslError> {
+        let (reply, result) = oneshot::channel();
+        self.submit(MailCommand::SendDirectFile {
+            agent,
+            content_id,
+            media_kind,
+            reply,
+        })?;
+        result.await.map_err(|_| AslError::SandboxUnavailable)?
+    }
+
+    pub(crate) async fn authorize_inbox(
+        &self,
+        path: std::path::PathBuf,
+        max_bytes: u64,
+    ) -> Result<Id128, AslError> {
+        let (reply, result) = oneshot::channel();
+        self.submit(MailCommand::AuthorizeInbox {
+            path,
+            max_bytes,
+            reply,
+        })?;
         result.await.map_err(|_| AslError::SandboxUnavailable)?
     }
 
@@ -480,11 +546,13 @@ pub(crate) struct HeldOffer {
     pub(crate) source: DownloadSource,
     pub(crate) connection: [u8; 16],
     pub(crate) room: Option<(Hash32, u64, GroupTransferBinding)>,
-    content: Hash32,
+    pub(crate) content: Hash32,
+    file_size: u64,
     expires: u64,
     logical_group_id: Option<Hash32>,
     source_room_id: Option<Hash32>,
     context_ref: Option<SemanticContextRef>,
+    pub(crate) offline_blob_reference: Option<asl_types::protocol::OfflineBlobReference>,
 }
 
 impl HeldOffer {
@@ -496,6 +564,7 @@ impl HeldOffer {
         };
         DownloadSelection {
             content_id: self.content,
+            expected_file_size: self.file_size,
             inbox_grant,
             filename: format!("asl-{}.{}", hex::encode(self.content.0), extension),
             sources: vec![self.source],
@@ -503,6 +572,7 @@ impl HeldOffer {
             group_logical_id: self.logical_group_id,
             group_source_room_id: self.source_room_id,
             context_ref: self.context_ref,
+            offline_blob_reference: self.offline_blob_reference,
         }
     }
 }
@@ -749,10 +819,12 @@ impl Mailbox {
                 connection,
                 room: None,
                 content: offer.content_id,
+                file_size: offer.file_size,
                 expires: offer.expires_at_ms.min(now.saturating_add(MAIL_TTL_MS)),
                 logical_group_id: None,
                 source_room_id: None,
                 context_ref: Some(offer.reference),
+                offline_blob_reference: None,
             },
         );
         if let Some(pending) = self.context_requests.get_mut(&key) {
@@ -851,10 +923,12 @@ impl Mailbox {
                 connection,
                 room: Some(room.clone()),
                 content: offer.content_id,
+                file_size: offer.file_size,
                 expires: offer.expires_at_ms.min(now.saturating_add(MAIL_TTL_MS)),
                 logical_group_id: None,
                 source_room_id: None,
                 context_ref: Some(offer.reference),
+                offline_blob_reference: None,
             },
         );
         let Some(pending) = self.group_context_requests.get_mut(&key) else {
@@ -1002,9 +1076,24 @@ impl Mailbox {
     // The global budget is shared by all identities and rooms. Duplicates
     // consume neither a host notification nor a new pending file selection.
     fn admit(&mut self, agent: AgentId, id: Id128, expires: u64, now: u64) -> bool {
+        self.admit_inner(agent, id, expires, now, true)
+    }
+
+    fn admit_persistent(&mut self, agent: AgentId, id: Id128, expires: u64, now: u64) -> bool {
+        self.admit_inner(agent, id, expires, now, false)
+    }
+
+    fn admit_inner(
+        &mut self,
+        agent: AgentId,
+        id: Id128,
+        expires: u64,
+        now: u64,
+        require_subscriber: bool,
+    ) -> bool {
         self.seen.retain(|(_, _, expiry)| *expiry > now);
         self.recent.retain(|at| now.saturating_sub(*at) < 1000);
-        if !self.interested()
+        if (require_subscriber && !self.interested())
             || now >= expires
             || self.recent.len() >= 8
             || self.seen.len() >= REPLAY_LIMIT
@@ -1062,6 +1151,13 @@ impl Mailbox {
                 e.created_at_ms,
                 e.expires_at_ms,
             ),
+            WireFrame::DirectMessage(m) => (
+                "message",
+                m.message_id,
+                m.message_id,
+                m.created_at_ms,
+                m.expires_at_ms,
+            ),
             WireFrame::Query(q) => (
                 "query",
                 q.message_id,
@@ -1099,7 +1195,13 @@ impl Mailbox {
             ),
             _ => return false,
         };
-        if created > now || !self.admit(source.agent_id, id, expiry, now) {
+        let persistent = matches!(frame, WireFrame::DirectMessage(_) | WireFrame::Offer(_));
+        let admitted = if persistent {
+            self.admit_persistent(source.agent_id, id, expiry, now)
+        } else {
+            self.admit(source.agent_id, id, expiry, now)
+        };
+        if created > now || !admitted {
             return false;
         }
         let mut details = json!({
@@ -1112,6 +1214,14 @@ impl Mailbox {
         });
         match frame {
             WireFrame::Expression(e) => details["expression"] = e.expression.to_json(),
+            WireFrame::DirectMessage(message) => {
+                details["text"] = json!(message.text.clone());
+                details["untrusted_remote_data"] = json!({
+                    "kind": "direct_message",
+                    "text": message.text,
+                    "source_agent": format!("agent:{}", hex::encode(source.agent_id.0)),
+                });
+            }
             WireFrame::ContextExpression(ContextExpression { .. }) => {
                 let Ok(bytes) = asl_types::protocol::encode_control(frame) else {
                     return false;
@@ -1141,19 +1251,19 @@ impl Mailbox {
                 details["control_cbor_hex"] = json!(hex::encode(bytes));
             }
             WireFrame::Offer(Offer {
+                message_id,
                 content_id,
                 file_size,
                 logical_group_id,
                 source_room_id,
+                offline_blob_reference,
                 ..
             }) => {
                 self.offers.retain(|_, offer| offer.expires > now);
                 if self.offers.len() >= HANDLE_LIMIT {
                     return false;
                 }
-                let Ok(handle) = fresh_id().map(Id128) else {
-                    return false;
-                };
+                let handle = *message_id;
                 details["offer_id"] = json!(hex::encode(handle.0));
                 details["content_id"] = json!(hex::encode(content_id.0));
                 details["file_size"] = json!(file_size);
@@ -1164,10 +1274,12 @@ impl Mailbox {
                         connection,
                         room,
                         content: *content_id,
+                        file_size: *file_size,
                         expires: expiry.min(now.saturating_add(MAIL_TTL_MS)),
                         logical_group_id: *logical_group_id,
                         source_room_id: *source_room_id,
                         context_ref: None,
+                        offline_blob_reference: offline_blob_reference.clone(),
                     },
                 );
             }
@@ -1183,7 +1295,8 @@ impl Mailbox {
             }
             _ => return false,
         }
-        self.port.events.send(MailEvent { kind, details }).is_ok()
+        let delivered = self.port.events.send(MailEvent { kind, details }).is_ok();
+        persistent || delivered
     }
 
     pub(crate) fn observe_contact_device_change(
@@ -1308,6 +1421,32 @@ mod context_offer_tests {
         protocol::{ContextAgreement, ContextAgreementStatus, ContextOffer, ContextRequest},
         task::GroupId,
     };
+
+    #[test]
+    fn direct_message_is_a_bounded_structured_inbox_event() {
+        let mut mailbox = Mailbox::default();
+        let mut events = mailbox.port.subscribe();
+        let source = DownloadSource {
+            agent_id: AgentId([3; 32]),
+            peer_id: DeviceIdentity::generate().unwrap().peer_id(),
+        };
+        let message = asl_types::protocol::DirectMessage {
+            message_id: Id128([1; 16]),
+            created_at_ms: 3,
+            expires_at_ms: 100,
+            text: "hello".into(),
+        };
+        assert!(mailbox.observe(
+            source,
+            [4; 16],
+            None,
+            &WireFrame::DirectMessage(message),
+            3,
+        ));
+        let event = events.try_recv().unwrap();
+        assert_eq!(event.kind, "message");
+        assert_eq!(event.details["text"], json!("hello"));
+    }
 
     #[test]
     fn only_a_correlated_context_offer_becomes_a_downloadable_inbox_event() {

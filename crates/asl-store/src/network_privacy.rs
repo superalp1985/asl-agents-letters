@@ -39,6 +39,15 @@ pub enum NetworkRouteFailure {
     Disconnected,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkDiscoveredPeer {
+    pub peer_id: String,
+    pub transport: String,
+    pub address: String,
+    pub state: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NetworkReport {
@@ -68,6 +77,8 @@ pub struct NetworkReport {
     pub failed_routes: usize,
     #[serde(default)]
     pub last_route_failure: Option<NetworkRouteFailure>,
+    #[serde(default)]
+    pub discovered_peers: Vec<NetworkDiscoveredPeer>,
 }
 
 impl Store {
@@ -118,6 +129,7 @@ impl Store {
             negotiating_routes: 0,
             failed_routes: 0,
             last_route_failure: None,
+            discovered_peers: Vec::new(),
         })
     }
 
@@ -129,6 +141,7 @@ impl Store {
             || report.relayed_routes > 100_000
             || report.negotiating_routes > 100_000
             || report.failed_routes > 100_000
+            || report.discovered_peers.len() > 256
         {
             return Err(AslError::InvalidMessage);
         }

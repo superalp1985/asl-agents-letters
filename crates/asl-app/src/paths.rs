@@ -44,10 +44,8 @@ impl AppPaths {
             return Err(AslError::InvalidStorageRoot);
         }
 
-        // Preserve the checked drive-absolute input for handle-based traversal.
-        // canonicalize() returns a verbatim path, a different Windows namespace.
-        let dos_root = root.to_path_buf();
         let root = root.canonicalize()?;
+        let dos_root = windows_dos_root(&root);
         validate_existing_components(&root)?;
         if !fs::metadata(&root)?.is_dir() {
             return Err(AslError::InvalidStorageRoot);
@@ -77,7 +75,7 @@ impl AppPaths {
         &self.root
     }
 
-    pub(crate) fn dos_root(&self) -> &Path {
+    pub fn dos_root(&self) -> &Path {
         &self.dos_root
     }
 
@@ -167,6 +165,24 @@ impl AppPaths {
     pub fn logs(&self) -> &Path {
         &self.logs
     }
+}
+
+pub fn canonicalize_existing_root(root: &Path) -> Result<PathBuf, AslError> {
+    if !root.is_dir() {
+        return Err(AslError::NotFound);
+    }
+    Ok(windows_dos_root(&root.canonicalize()?))
+}
+
+fn windows_dos_root(root: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let text = root.to_string_lossy();
+        if let Some(drive_path) = text.strip_prefix(r"\\?\") {
+            return PathBuf::from(drive_path);
+        }
+    }
+    root.to_path_buf()
 }
 
 fn is_local_storage_path(path: &Path) -> bool {

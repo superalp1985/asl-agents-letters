@@ -37,7 +37,7 @@ impl LocalPipeServer {
         let runtime_path = runtime_directory()?;
         let runtime = ensure_private_directory(&runtime_path)?;
         let path = socket_path(&runtime_path, root.identity(), recovery)?;
-        if recovery && path.exists() {
+        if path.exists() {
             clear_stale_socket(&path)?;
         }
         let listener = UnixListener::bind(&path)?;
@@ -246,5 +246,37 @@ fn identity_from_metadata(metadata: &fs::Metadata) -> FileIdentity {
     FileIdentity {
         volume_serial: metadata.dev(),
         file_id,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    #[test]
+    fn normal_endpoint_reclaims_a_stale_socket() {
+        let root = tempfile::tempdir().unwrap();
+        let root_pin = pin_directory(root.path()).unwrap();
+        let runtime_path = runtime_directory().unwrap();
+        let _runtime = ensure_private_directory(&runtime_path).unwrap();
+        let path = socket_path(&runtime_path, root_pin.identity(), false).unwrap();
+
+        let _ = fs::remove_file(&path);
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        drop(listener);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(path.exists());
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let server = runtime
+            .block_on(async { LocalPipeServer::bind(root.path()) })
+            .unwrap();
+        drop(server);
+        assert!(!path.exists());
     }
 }

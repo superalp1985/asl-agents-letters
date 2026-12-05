@@ -354,6 +354,7 @@ fn fallback(
             expires_at_ms: query.expires_at_ms,
             logical_group_id: None,
             source_room_id: None,
+            offline_blob_reference: None,
         }),
         _ => answer(
             query,

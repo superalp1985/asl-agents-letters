@@ -7,6 +7,7 @@ mod group_removal;
 mod semantic_context;
 mod shard;
 
+pub use multiaddr::Multiaddr;
 use serde::Serialize;
 use serde_json::Value as Json;
 
@@ -50,7 +51,7 @@ pub use shard::{
 };
 
 pub const ASL_PROTOCOL_MAJOR: u16 = 1;
-pub const ASL_PROTOCOL_MINOR: u16 = 4;
+pub const ASL_PROTOCOL_MINOR: u16 = 5;
 pub const MAX_PAIRING_NOTE_CHARS: usize = 120;
 pub const MAX_PAIRING_NOTE_BYTES: usize = MAX_PAIRING_NOTE_CHARS * 4;
 pub const PAKE_SHARE_BYTES: usize = 33;
@@ -58,6 +59,9 @@ pub const MIN_PAKE_CODE_DIGITS: u8 = 6;
 pub const MAX_PAKE_CODE_DIGITS: u8 = 12;
 pub const MAX_PAKE_LIFETIME_MS: u64 = 15 * 60 * 1_000;
 pub const MAX_CONTACT_PROVENANCE_LIFETIME_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
+pub const MAX_OFFLINE_BLOB_PROVIDERS: usize = 4;
+pub const MAX_OFFLINE_BLOB_MULTIADDR_BYTES: usize = 512;
+pub const MAX_DIRECT_MESSAGE_BYTES: usize = 16 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ContactProvenance {
@@ -357,6 +361,7 @@ pub struct Hello {
     pub major: u16,
     pub minor: u16,
     pub features: Vec<Feature>,
+    pub signed_directory: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -385,6 +390,22 @@ pub struct Answer {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OfflineBlobProvider {
+    pub peer_id: PeerId,
+    pub multiaddr: Multiaddr,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OfflineBlobReference {
+    pub blob_id: Hash32,
+    pub encryption_key: [u8; 32],
+    pub nonce_prefix: [u8; 16],
+    pub retention_until_ms: u64,
+    pub encrypted_manifest_shard_count: u16,
+    pub providers: Vec<OfflineBlobProvider>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Offer {
     pub message_id: Id128,
     pub root_task_id: Id128,
@@ -395,6 +416,7 @@ pub struct Offer {
     pub expires_at_ms: u64,
     pub logical_group_id: Option<Hash32>,
     pub source_room_id: Option<Hash32>,
+    pub offline_blob_reference: Option<OfflineBlobReference>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -557,6 +579,14 @@ pub struct GroupEnvelope {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DirectMessage {
+    pub message_id: Id128,
+    pub created_at_ms: u64,
+    pub expires_at_ms: u64,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum WireFrame {
     Hello(Hello),
     Query(Query),
@@ -577,6 +607,7 @@ pub enum WireFrame {
     PakeConfirm(PakeConfirm),
     PakeReceipt(PakeReceipt),
     GroupEnvelope(GroupEnvelope),
+    DirectMessage(DirectMessage),
     Expression(ExpressionLetter),
     ContextRequest(ContextRequest),
     ContextOffer(ContextOffer),
@@ -602,6 +633,7 @@ impl WireFrame {
                 | Self::PakeAnswer(_)
                 | Self::PakeConfirm(_)
                 | Self::PakeReceipt(_)
+                | Self::DirectMessage(_)
                 | Self::Expression(_)
                 | Self::ContextRequest(_)
                 | Self::ContextOffer(_)

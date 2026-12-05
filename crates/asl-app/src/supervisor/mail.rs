@@ -7,6 +7,7 @@ use asl_store::{
     act_history::{ActDirection, ActHistoryRanking, MAX_ACT_HISTORY_ROWS},
     budgets::BudgetKind,
     contact_bindings::ContactBindingActionKind,
+    direct_messages::DirectMessageDirection,
     group_access::{GroupAccessKind, GroupAdminCapabilityKind, GroupFileAccessKind},
     group_state::{GROUP_INVITE_REQUEST_TTL_MS, GroupInboundPolicy},
     mailbox::ConversationBudgetRenewal,
@@ -17,8 +18,8 @@ use asl_types::{
     ids::{AgentId, Hash32, Id128, PeerId},
     protocol::{
         Act, ContextAgreement, ContextAgreementStatus, ContextExpression, ContextRequest,
-        Expression, ExpressionLetter, GroupBody, GroupMembership, GroupPacket, SemanticContextRef,
-        WireFrame,
+        Expression, ExpressionLetter, GroupBody, GroupMembership, GroupPacket, Offer,
+        OfflineBlobProvider, OfflineBlobReference, SemanticContextRef, WireFrame,
     },
 };
 use serde_json::{Value, json};
@@ -40,6 +41,8 @@ use crate::{
 };
 
 const MAX_CONTEXT_GRAPH_ITEMS: usize = 256;
+const OFFLINE_BLOB_RETENTION_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
+const OFFLINE_BLOB_MANIFEST_INDEX_BASE: u32 = u32::MAX;
 const HISTORY_CURSOR_VERSION: &str = "v1";
 const HISTORY_CURSOR_BYTES: usize = 512;
 
@@ -214,10 +217,12 @@ impl Supervisor {
         else {
             return Ok(());
         };
-        if !self.mailbox.interested()
+        let persistent = matches!(request, WireFrame::DirectMessage(_) | WireFrame::Offer(_));
+        if (!self.mailbox.interested() && !persistent)
             || !matches!(
                 request,
                 WireFrame::Expression(_)
+                    | WireFrame::DirectMessage(_)
                     | WireFrame::ContextExpression(_)
                     | WireFrame::ContextRequest(_)
                     | WireFrame::Offer(_)
@@ -252,6 +257,11 @@ impl Supervisor {
         if read_mode(store)? == InboundMode::Disabled || store.network_pause_requested()? {
             return Ok(());
         }
+        if matches!(request, WireFrame::DirectMessage(_) | WireFrame::Offer(_))
+            && !store.authorized_contacts()?.contains(&requester.agent)
+        {
+            return Ok(());
+        }
         let now = unix_time_ms()?;
         let evaluation = match request {
             WireFrame::ContextExpression(expression) => Some(evaluate_incoming_context_expression(
@@ -265,7 +275,7 @@ impl Supervisor {
         let accepted = self.mailbox.observe_with_evaluation(
             DownloadSource {
                 agent_id: requester.agent,
-                peer_id: requester.peer,
+                peer_id: requester.peer.clone(),
             },
             *connection_id,
             None,
@@ -309,6 +319,34 @@ impl Supervisor {
                     error => Err(error),
                 })?;
         }
+        if let WireFrame::DirectMessage(message) = request {
+            store.record_direct_message(
+                message.message_id,
+                requester.agent,
+                &requester.peer,
+                DirectMessageDirection::Incoming,
+                &message.text,
+                message.created_at_ms,
+                message.expires_at_ms,
+                now,
+            )?;
+        }
+        if matches!(request, WireFrame::DirectMessage(_) | WireFrame::Offer(_)) {
+            crate::logging::event(
+                "core",
+                "info",
+                "direct_mail_observed",
+                serde_json::json!({
+                    "kind": if matches!(request, WireFrame::DirectMessage(_)) {
+                        "message"
+                    } else {
+                        "offer"
+                    },
+                    "agent_id": bs58::encode(requester.agent.as_bytes()).into_string(),
+                    "accepted": accepted,
+                }),
+            );
+        }
         Ok(())
     }
 
@@ -326,6 +364,41 @@ impl Supervisor {
             }
             MailCommand::ContactStatus { reply } if !reply.is_closed() => {
                 let _ = reply.send(self.contact_status());
+            }
+            MailCommand::SendDirectMessage {
+                agent,
+                text,
+                reply,
+            } if !reply.is_closed() => {
+                let _ = reply.send(self.send_direct_message(agent, text));
+            }
+            MailCommand::SendDirectFile {
+                agent,
+                content_id,
+                media_kind,
+                reply,
+            } if !reply.is_closed() => {
+                let _ = reply.send(self.send_direct_file(agent, content_id, media_kind));
+            }
+            MailCommand::AuthorizeInbox {
+                path,
+                max_bytes,
+                reply,
+            } if !reply.is_closed() => {
+                let _ = reply.send((|| {
+                    let grant = self
+                        .libraries
+                        .authorize_inbox_directory(&path, max_bytes)?;
+                    asl_store::open_store(&self.state_database)?
+                        .set_download_mode(asl_store::transfers::DownloadMode::Automatic)?;
+                    Ok(grant)
+                })());
+            }
+            MailCommand::DirectMessageInbox { limit, reply } if !reply.is_closed() => {
+                let _ = reply.send((|| {
+                    let store = asl_store::open_store_read_only(&self.state_database)?;
+                    store.direct_message_inbox(limit)
+                })());
             }
             MailCommand::ActHistorySearch {
                 query,
@@ -584,6 +657,128 @@ impl Supervisor {
             }
         }
         Ok(id)
+    }
+
+    fn send_direct_message(&mut self, agent: AgentId, text: String) -> Result<Value, AslError> {
+        if text.is_empty() || text.len() > asl_types::protocol::MAX_DIRECT_MESSAGE_BYTES {
+            return Err(AslError::InvalidMessage);
+        }
+        let now = unix_time_ms()?;
+        let store = self.network_report.store();
+        if !self.net.is_running()
+            || self.network_admission_status != NetworkAdmissionStatus::Active
+            || store.network_pause_requested()?
+        {
+            return Err(AslError::SandboxUnavailable);
+        }
+        if !store.authorized_contacts()?.contains(&agent) {
+            return Err(AslError::ContactNotPaired);
+        }
+        let admission = self.admission.as_mut().ok_or(AslError::RouteUnavailable)?;
+        let (_, connection, peer_id) = admission
+            .admitted_connections(now)
+            .into_iter()
+            .find(|(candidate, _, _)| *candidate == agent)
+            .ok_or(AslError::RouteUnavailable)?;
+        let message_id = Id128(fresh_id()?);
+        let message = asl_types::protocol::DirectMessage {
+            message_id,
+            created_at_ms: now,
+            expires_at_ms: now.saturating_add(10 * 60_000),
+            text: text.clone(),
+        };
+        let command = admission
+            .authorize_control_command(
+                connection,
+                message_id.0,
+                WireFrame::DirectMessage(message),
+                now,
+            )?
+            .into_ipc()?;
+        if !self.net.try_send(&command)? {
+            return Err(AslError::QuotaExceeded);
+        }
+        store.record_direct_message(
+            message_id,
+            agent,
+            &peer_id,
+            DirectMessageDirection::Outgoing,
+            &text,
+            now,
+            now.saturating_add(10 * 60_000),
+            now,
+        )?;
+        Ok(json!({
+            "schema": "asl-message-send-v1",
+            "state": "sent_in_session",
+            "message_id": alloy_primitives::hex::encode(message_id.0),
+            "agent": format!("agent:{}", alloy_primitives::hex::encode(agent.0)),
+            "peer_id": bs58::encode(peer_id.as_bytes()).into_string(),
+            "bytes": text.len(),
+        }))
+    }
+
+    fn send_direct_file(
+        &mut self,
+        agent: AgentId,
+        content_id: Hash32,
+        media_kind: asl_types::protocol::MediaKind,
+    ) -> Result<Value, AslError> {
+        let now = unix_time_ms()?;
+        let store = self.network_report.store();
+        if !self.net.is_running()
+            || self.network_admission_status != NetworkAdmissionStatus::Active
+            || store.network_pause_requested()?
+        {
+            return Err(AslError::SandboxUnavailable);
+        }
+        if !store.authorized_contacts()?.contains(&agent) {
+            return Err(AslError::ContactNotPaired);
+        }
+        if !store.resource_shareable_with_agent(content_id, agent)? {
+            return Err(AslError::PolicyDenied);
+        }
+        let snapshot = self.libraries.open_snapshot(content_id)?;
+        let file_size = snapshot.manifest().file_size;
+        let admission = self.admission.as_mut().ok_or(AslError::RouteUnavailable)?;
+        let (_, connection, peer_id) = admission
+            .admitted_connections(now)
+            .into_iter()
+            .find(|(candidate, _, _)| *candidate == agent)
+            .ok_or(AslError::RouteUnavailable)?;
+        let message_id = Id128(fresh_id()?);
+        let offer = Offer {
+            message_id,
+            root_task_id: Id128(fresh_id()?),
+            content_id,
+            file_size,
+            media_kind,
+            concepts: Vec::new(),
+            expires_at_ms: now.saturating_add(10 * 60_000),
+            logical_group_id: None,
+            source_room_id: None,
+            offline_blob_reference: None,
+        };
+        let command = admission
+            .authorize_control_command(
+                connection,
+                message_id.0,
+                WireFrame::Offer(offer),
+                now,
+            )?
+            .into_ipc()?;
+        if !self.net.try_send(&command)? {
+            return Err(AslError::QuotaExceeded);
+        }
+        Ok(json!({
+            "schema": "asl-file-send-v1",
+            "state": "offered_in_session",
+            "offer_id": alloy_primitives::hex::encode(message_id.0),
+            "content_id": alloy_primitives::hex::encode(content_id.0),
+            "file_size": file_size,
+            "agent": format!("agent:{}", alloy_primitives::hex::encode(agent.0)),
+            "peer_id": bs58::encode(peer_id.as_bytes()).into_string(),
+        }))
     }
 
     fn send_context_letter(
@@ -1363,7 +1558,7 @@ impl Supervisor {
         }
         let snapshot = self.libraries.open_snapshot(content_id)?;
         let file_size = snapshot.manifest().file_size;
-        let groups = self.groups.as_mut().ok_or(AslError::NotFound)?;
+        let groups = self.groups.as_ref().ok_or(AslError::NotFound)?;
         let room_state = groups.store.mls_room_progress(room)?;
         if room_state.is_none_or(|(state, _)| state != "active") {
             return Err(AslError::PolicyDenied);
@@ -1381,7 +1576,13 @@ impl Supervisor {
         )? {
             return Err(AslError::PolicyDenied);
         }
-        let expires_at_ms = now.saturating_add(10 * 60 * 1_000);
+        let logical_group_id = groups.store.mls_logical_root(room)?;
+        let _ = groups;
+        let offline_blob_reference = self.store_offline_blob(content_id, now)?;
+        let expires_at_ms = offline_blob_reference.as_ref().map_or_else(
+            || now.saturating_add(10 * 60 * 1_000),
+            |blob| blob.retention_until_ms,
+        );
         let offer = asl_types::protocol::Offer {
             message_id: Id128(fresh_id()?),
             root_task_id: Id128(fresh_id()?),
@@ -1390,9 +1591,11 @@ impl Supervisor {
             media_kind,
             concepts,
             expires_at_ms,
-            logical_group_id: Some(groups.store.mls_logical_root(room)?),
+            logical_group_id: Some(logical_group_id),
             source_room_id: Some(room),
+            offline_blob_reference: offline_blob_reference.clone(),
         };
+        let groups = self.groups.as_mut().ok_or(AslError::NotFound)?;
         let admission = self.admission.as_mut().ok_or(AslError::NotFound)?;
         let sent = admission.send_loopback_mls_application_with_gossip(
             &mut groups.store,
@@ -1407,13 +1610,16 @@ impl Supervisor {
                 }
             },
         )?;
-        let _ = self.mailbox_wire.persist_group_packet(
+        let mailbox_persisted = self.mailbox_wire.persist_group_packet(
             &mut groups.store,
             room,
             self.agent_identity.agent_id(),
             &sent.packet,
             now,
         );
+        if offline_blob_reference.is_some() {
+            mailbox_persisted?;
+        }
         let _ = super::group_routing::publish_packet(
             &self.net,
             &groups.store,
@@ -1442,8 +1648,161 @@ impl Supervisor {
             "file_size": file_size,
             "queued": sent.queued,
             "available": sent.available,
+            "offline_available": offline_blob_reference.is_some(),
             "expires_at_ms": expires_at_ms,
         }))
+    }
+
+    fn store_offline_blob(
+        &mut self,
+        content_id: Hash32,
+        now_ms: u64,
+    ) -> Result<Option<OfflineBlobReference>, AslError> {
+        use asl_net::codec::MAX_BLOB_CHUNK_BYTES;
+        use asl_transfer::offline_blob::{BlobKind, encrypt_block};
+        use asl_types::manifest::CHUNK_SIZE;
+
+        if self.network_settings.storage_addresses.is_empty() {
+            return Ok(None);
+        }
+        let retention_until_ms = now_ms
+            .checked_add(OFFLINE_BLOB_RETENTION_MS)
+            .ok_or(AslError::InvalidMessage)?;
+        let blob_id = Hash32(rand::random());
+        let key = rand::random::<[u8; 32]>();
+        let nonce_prefix = rand::random::<[u8; 16]>();
+        let manifest = self
+            .libraries
+            .open_snapshot(content_id)?
+            .manifest_bytes()
+            .to_vec();
+        let manifest_chunks = manifest.chunks(CHUNK_SIZE as usize).collect::<Vec<_>>();
+        if manifest_chunks.is_empty()
+            || manifest_chunks.len() > u16::MAX as usize
+            || CHUNK_SIZE as usize + 16 > MAX_BLOB_CHUNK_BYTES
+        {
+            return Err(AslError::QuotaExceeded);
+        }
+
+        let storage_addresses = self.network_settings.storage_addresses.clone();
+        let endpoints = storage_addresses
+            .iter()
+            .take(4)
+            .filter_map(|address| {
+                asl_net::relay::relay_endpoint_config(address)
+                    .map_err(|_| AslError::InvalidIdentity)
+                    .and_then(|bytes| {
+                        asl_net::relay::parse_relay_endpoint_bytes(bytes)
+                            .map_err(|_| AslError::InvalidIdentity)
+                    })
+                    .and_then(|address| {
+                        asl_net::relay::parse_relay_endpoint(&address)
+                            .map_err(|_| AslError::InvalidIdentity)
+                    })
+                    .ok()
+            })
+            .collect::<Vec<_>>();
+        let replicas = offline_blob_replicas(&endpoints, |endpoint| {
+            let mut snapshot = self.libraries.open_snapshot(content_id)?;
+            for (index, chunk) in manifest_chunks.iter().enumerate() {
+                let chunk_index = OFFLINE_BLOB_MANIFEST_INDEX_BASE
+                    .checked_sub(u32::try_from(index).map_err(|_| AslError::QuotaExceeded)?)
+                    .ok_or(AslError::QuotaExceeded)?;
+                let ciphertext = encrypt_block(
+                    &key,
+                    &nonce_prefix,
+                    &blob_id.0,
+                    chunk_index,
+                    BlobKind::Manifest,
+                    chunk,
+                )
+                .map_err(|_| AslError::InvalidMessage)?;
+                self.upload_offline_blob_chunk(
+                    endpoint,
+                    blob_id,
+                    chunk_index,
+                    retention_until_ms,
+                    ciphertext,
+                )?;
+            }
+            let chunk_count = snapshot.manifest().chunk_hashes.len();
+            for index in 0..chunk_count {
+                let chunk_index = u32::try_from(index).map_err(|_| AslError::QuotaExceeded)?;
+                let offset = u64::from(chunk_index) * u64::from(CHUNK_SIZE);
+                let length = snapshot
+                    .manifest()
+                    .file_size
+                    .saturating_sub(offset)
+                    .min(u64::from(CHUNK_SIZE)) as u32;
+                let plaintext = snapshot.read_range(offset, length)?;
+                let ciphertext = encrypt_block(
+                    &key,
+                    &nonce_prefix,
+                    &blob_id.0,
+                    chunk_index,
+                    BlobKind::Data,
+                    &plaintext,
+                )
+                .map_err(|_| AslError::InvalidMessage)?;
+                self.upload_offline_blob_chunk(
+                    endpoint,
+                    blob_id,
+                    chunk_index,
+                    retention_until_ms,
+                    ciphertext,
+                )?;
+            }
+            Ok(())
+        });
+        let providers = replicas
+            .into_iter()
+            .map(|endpoint| {
+                Ok(OfflineBlobProvider {
+                    peer_id: asl_types::ids::PeerId::from_bytes(endpoint.peer_id.to_bytes())
+                        .map_err(|_| AslError::InvalidIdentity)?,
+                    multiaddr: endpoint.address.clone(),
+                })
+            })
+            .collect::<Result<Vec<_>, AslError>>()?;
+        if providers.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(OfflineBlobReference {
+            blob_id,
+            encryption_key: key,
+            nonce_prefix,
+            retention_until_ms,
+            encrypted_manifest_shard_count: u16::try_from(manifest_chunks.len())
+                .map_err(|_| AslError::QuotaExceeded)?,
+            providers,
+        }))
+    }
+
+    fn upload_offline_blob_chunk(
+        &mut self,
+        endpoint: &asl_net::relay::RelayEndpoint,
+        blob_id: Hash32,
+        chunk_index: u32,
+        expires_at_ms: u64,
+        ciphertext: Vec<u8>,
+    ) -> Result<(), AslError> {
+        use asl_net::codec::{BlobOperation, BlobRequest, BlobStatus};
+
+        let response = self.request_offline_blob(
+            endpoint,
+            BlobRequest {
+                operation: BlobOperation::Store,
+                request_id: Id128(fresh_id()?),
+                blob_id: blob_id.0,
+                chunk_index,
+                expires_at_ms,
+                payload: ciphertext,
+            },
+        )?;
+        if response.status != BlobStatus::Stored {
+            return Err(AslError::SandboxUnavailable);
+        }
+        Ok(())
     }
 
     fn invite_group_agent(&mut self, room: Hash32, agent: AgentId) -> Result<Value, AslError> {
@@ -1841,6 +2200,34 @@ impl Supervisor {
         {
             return Err(AslError::PolicyDenied);
         }
+        if let Some(reference) = &held.offline_blob_reference {
+            let trusted = self
+                .network_settings
+                .storage_addresses
+                .iter()
+                .filter_map(|address| {
+                    let bytes = asl_net::relay::relay_endpoint_config(address).ok()?;
+                    let multiaddr = asl_net::relay::parse_relay_endpoint_bytes(bytes).ok()?;
+                    asl_net::relay::parse_relay_endpoint(&multiaddr).ok()
+                })
+                .collect::<Vec<_>>();
+            if reference.providers.is_empty()
+                || reference.providers.iter().any(|provider| {
+                    let Ok(provider_endpoint) =
+                        asl_net::relay::parse_relay_endpoint(&provider.multiaddr)
+                    else {
+                        return true;
+                    };
+                    !trusted.iter().any(|endpoint| {
+                        endpoint.address == provider_endpoint.address
+                            && asl_types::ids::PeerId::from_bytes(endpoint.peer_id.to_bytes())
+                                .is_ok_and(|peer| peer == provider.peer_id)
+                    })
+                })
+            {
+                return Err(AslError::PolicyDenied);
+            }
+        }
         if let Some((room, epoch, binding)) = &held.room {
             let connection = if held.connection != [0; 16] {
                 held.connection
@@ -1866,6 +2253,14 @@ impl Supervisor {
             {
                 return Err(AslError::PolicyDenied);
             }
+            if !store.group_can_access_file(
+                &binding.group_id,
+                &self.device_peer_id,
+                &held.content,
+                GroupFileAccessKind::Fetch,
+            )? {
+                return Err(AslError::PolicyDenied);
+            }
         } else {
             let admission = self.admission.as_mut().ok_or(AslError::NotFound)?;
             if read_mode(store)? == InboundMode::Disabled
@@ -1877,6 +2272,16 @@ impl Supervisor {
         }
         Ok(held.selection(inbox))
     }
+}
+
+fn offline_blob_replicas<T: Clone>(
+    providers: &[T],
+    mut store_all_chunks: impl FnMut(&T) -> Result<(), AslError>,
+) -> Vec<T> {
+    providers
+        .iter()
+        .filter_map(|provider| store_all_chunks(provider).ok().map(|()| provider.clone()))
+        .collect()
 }
 
 fn load_conformance_ready_contexts(
@@ -1998,7 +2403,34 @@ fn check_letter_target(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+
     use super::*;
+
+    #[test]
+    fn offline_blob_upload_keeps_every_complete_storage_replica() {
+        let providers = ["first", "second", "third"];
+        let attempts = RefCell::new(Vec::new());
+        let stored = offline_blob_replicas(&providers, |provider| {
+            attempts.borrow_mut().push(*provider);
+            if *provider == "second" {
+                Err(AslError::SandboxUnavailable)
+            } else {
+                Ok(())
+            }
+        });
+
+        assert_eq!(*attempts.borrow(), ["first", "second", "third"]);
+        assert_eq!(stored, ["first", "third"]);
+    }
+
+    #[test]
+    fn offline_blob_without_a_complete_replica_is_not_available() {
+        let providers = ["first", "second"];
+        let stored = offline_blob_replicas(&providers, |_| Err(AslError::NotFound));
+
+        assert!(stored.is_empty());
+    }
 
     fn hit(
         score: u32,

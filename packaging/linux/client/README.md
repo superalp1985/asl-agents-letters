@@ -26,6 +26,30 @@ cd asl-client-linux-x86_64-<version>
 
 离线安装器会核对目标必须为相同 Ubuntu 版本和 CPU 架构，校验每个 `.deb`
 的 SHA-256，跳过已安装且版本相同或更新的包，再用 `dpkg` 安装其余包。
+例如，22.04 的离线依赖不能用于 26.04；26.04 机器已具备所需运行库时可
+直接运行 `./install.sh`。需要制作 26.04 离线包时，在一台可访问 Ubuntu
+26.04 APT 源的 x86_64 Ubuntu 26.04 机器上，从 ASL 源码目录执行：
+
+```bash
+sudo bash ./scripts/prepare-linux-client-deps.sh \
+  --output-dir "$HOME/asl-client-ubuntu-26.04-amd64-deps"
+```
+
+把生成的依赖目录交给 Ubuntu 22.04 构建机，并传给客户端打包器：
+
+```bash
+ASL_CARGO_OFFLINE=1 \
+bash ./scripts/package-linux-client.sh \
+  --offline \
+  --no-deb \
+  --allow-dirty \
+  --apt-deps-dir "/path/to/asl-client-ubuntu-26.04-amd64-deps" \
+  --output-dir "$PWD/target/linux-client-ubuntu-26.04"
+```
+
+输出 tar 包中的 `TARGET-UBUNTU.txt` 会固定为 26.04/amd64，安装器只会在
+对应 Ubuntu 版本和架构安装这组依赖。`--allow-dirty` 产物是本地验收包，
+不能作为正式发布包。
 
 不带依赖的 tar 包也可联网安装。执行：
 
@@ -36,6 +60,32 @@ cd asl-client-linux-x86_64-<version>
 ASL 六个可执行文件始终在包内。用户不需要 Rust、Cargo、源码或 crates.io。
 系统图形和 Wayland/X11 库属于 Ubuntu 桌面运行环境，不能把 22.04 的库
 复制到 24.04 冒充通用运行时。
+
+## 自签名核验
+
+本测试包使用项目自签 Ed25519 密钥，公钥指纹为
+`c4d8b3707a5e47d570a2b59d1beba461bb8508f8992e7c6067bcb05f0f692037`。
+这是测试发布者密钥，不是官方签名。先通过独立渠道核对该指纹，再验证 tar 包：
+
+```bash
+./verify-release.sh \
+  ../asl-client-linux-x86_64-1.0.0.tar.gz \
+  ../signatures/tar/asl-client-linux-x86_64-1.0.0.tar.gz.sig \
+  ../signatures/tar/asl-client-linux-x86_64-1.0.0.tar.gz.release-key.pem \
+  ASL-LINUX-CLIENT-RELEASE-v1 \
+  ../signatures/tar/asl-client-linux-x86_64-1.0.0.tar.gz.sha256 \
+  c4d8b3707a5e47d570a2b59d1beba461bb8508f8992e7c6067bcb05f0f692037
+```
+
+`.deb` 的验证命令只需将包、签名、公钥和散列文件路径改为
+`asl-client_1.0.0_amd64.deb` 及 `signatures/deb/` 中对应文件。安装后的
+deb 使用 `/usr/bin/asl-verify-release` 执行同一条命令。
+
+签名载荷的精确字节定义为
+`ASL-LINUX-CLIENT-RELEASE-v1` 的 UTF-8 字节、一个 NUL 字节，以及签名目录中
+`<artifact>.manifest.json` 的完整原始文件字节。manifest 必须是 ASCII、
+键排序、无多余空白的紧凑 JSON，并以一个 LF 结束；工具不会重新序列化它。
+完整说明和一条命令示例见包内 `VERIFY-RELEASE.md`。
 
 ## tar.gz 安装
 
@@ -77,6 +127,37 @@ cd asl-client-linux-x86_64-<version>
 ```
 
 也可从应用菜单选择 ASL。首次启动会要求选择中文或 English，中文为默认语言。
+启动摘要还会明确询问是否允许 ASL 自动发现和连接。默认 TOFU 授权后即可使用本机根身份、签名设备目录和首次配对绑定；发行包带有链身份与提交配置时才可选执行登记，自付路线可能花费链原生 Gas，摘要会在确认时明确提示。缺少链配置不影响默认配对、群聊和文件传输。授权不会自动添加联系人、加入群组或批准文件传输；拒绝时网络保持暂停。UFW 已启用时，桌面会请求一次受限规则授权；UFW 未启用时安装器和 ASL 都不会擅自启用它。
+
+## 自动联网部署
+
+ASL 客户端不要求 ASL 专用公网节点。首次授权后，客户端通过通用 Mainline
+DHT 自动发现对等端；LAN 使用 mDNS 和私网直连；公网优先直连。支持 PCP、
+UPnP 或 NAT-PMP 的路由器会自动映射 TCP/QUIC 端口，不需要用户手工配置端口
+转发。公共 DHT 参与者会看到本机公网 IP 和端口。路由器不支持映射、处于
+CGNAT 或双重 NAT 时，直连可能不可达；志愿中继是可选路径，不是 ASL 固定
+服务器。没有在线收件节点托管密文时，文件仍可在双方在线时直接传输，但
+离线收件不可用。
+
+可选链锚点才需要真实部署的公共 IdentityRegistry、可验证的链 RPC 和本机
+授权的交易提交路径；默认 TOFU 不依赖这些配置。客户端可以包含组织网络的可选
+签名 seed；公共 DHT 发现不依赖它。
+Ubuntu 上的 Sepolia 部署、配置生成与每设备准入步骤见
+[`CHAIN-IDENTITY-DEPLOYMENT-UBUNTU.md`](CHAIN-IDENTITY-DEPLOYMENT-UBUNTU.md)。
+
+部署客户端：
+
+```bash
+sha256sum -c asl-client-linux-x86_64-<version>.tar.gz.sha256
+tar -xzf asl-client-linux-x86_64-<version>.tar.gz
+cd asl-client-linux-x86_64-<version>
+./install.sh --install-system-dependencies
+"$HOME/.local/bin/asl-launch"
+```
+
+首次启动时一次授权自动发现和连接；联系人配对、入群、群聊和文件收发仍分别
+按客户端权限授权。缺少 `network_seeds` 不阻止公共 DHT 发现。缺少链身份配置
+不影响 TOFU 配对、聊天和文件接收；只有显式启用链锚点的节点才要求对应配置。
 
 ## .deb 安装与升级
 

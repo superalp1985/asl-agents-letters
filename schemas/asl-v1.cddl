@@ -1,13 +1,13 @@
 ; ASL/1 peer-to-peer protocol.
 ; All map keys and enum values are unsigned integers. Wire text is allowed only
-; in pairing-invite[8] and MLS-decrypted act[5] nl-body.
+; in pairing-invite[8], direct-message[5], and MLS-decrypted act[5] nl-body.
 ; Decoders MUST reject unknown keys, duplicate keys, indefinite lengths,
 ; non-preferred integers, trailing bytes, and non-deterministic encodings.
 
 control-frame = hello / query / answer / offer / fetch-request /
                 fetch-grant / error / ack / profile / fetch-pending / expression-letter /
                 context-request / context-offer / context-agreement / context-expression /
-                pake-start / pake-answer / pake-confirm / pake-receipt
+                pake-start / pake-answer / pake-confirm / pake-receipt / direct-message
 identity-proof-frame = identity-proof-request / identity-proof
 pairing-frame = pairing-invite / pairing-exchange
 group-frame = group-envelope
@@ -107,7 +107,8 @@ hello = {
   5: device-certificate,
   6: uint .le 65535,
   7: uint .le 65535,
-  8: [0*16 feature-id]
+  8: [0*16 feature-id],
+  ? 9: bstr .size (1..8192)
 }
 
 query = {
@@ -155,7 +156,22 @@ offer = {
   7: topic-refs,
   8: time-ms,
   ? 9: hash32,
-  ? 10: hash32
+  ? 10: hash32,
+  ? 11: offline-blob-reference
+}
+
+offline-blob-reference = {
+  0: hash32,
+  1: bstr .size 32,
+  2: bstr .size 16,
+  3: positive-time-ms,
+  4: 1..65535,
+  5: [1*4 offline-blob-provider]
+}
+
+offline-blob-provider = {
+  0: peer-id,
+  1: tstr .size (1..512)
 }
 
 fetch-request = {
@@ -467,6 +483,17 @@ group-envelope = {
   4: uint,
   5: group-operation,
   6: bstr .size (1..65536)
+}
+
+; End-to-end text carried only after authenticated TOFU/chain admission and
+; only for a locally authorized contact. It is not a file, Act, or MLS frame.
+direct-message = {
+  0: 1,
+  1: 24,
+  2: id128,
+  3: positive-time-ms,
+  4: positive-time-ms,
+  5: tstr .size (1..16384)
 }
 
 ; Second-pass validation of the exact CBOR item inside key 6 for group operation 1.

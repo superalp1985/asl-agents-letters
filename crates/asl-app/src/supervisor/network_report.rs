@@ -1,14 +1,18 @@
 use std::collections::{HashMap, HashSet};
 
-use asl_net::transport::{ReachabilityState, RouteFailure, RouteState};
+use asl_net::transport::{
+    DiscoveryCandidateState, ReachabilityState, RouteFailure, RouteState, TransportKind,
+};
 use asl_store::{
     Store,
     network_privacy::{
-        NetworkReachability, NetworkReport, NetworkRouteFailure, NetworkRuntimeState,
+        NetworkDiscoveredPeer, NetworkReachability, NetworkReport, NetworkRouteFailure,
+        NetworkRuntimeState,
     },
 };
 use asl_types::error::AslError;
 use asl_types::ids::PeerId;
+use std::net::SocketAddr;
 
 use crate::{
     network::NetworkEvent,
@@ -23,6 +27,8 @@ pub(super) struct NetworkStatus {
     reserved_relays: HashSet<PeerId>,
     listeners: HashSet<String>,
     routes: HashMap<PeerId, RouteState>,
+    discovered_peers:
+        HashMap<(PeerId, TransportKind, SocketAddr), DiscoveryCandidateState>,
     reachability: NetworkReachability,
     reachability_confidence: u8,
     public_entry: bool,
@@ -43,6 +49,7 @@ impl NetworkStatus {
             reserved_relays: HashSet::new(),
             listeners: HashSet::new(),
             routes: HashMap::new(),
+            discovered_peers: HashMap::new(),
             reachability: NetworkReachability::Unreported,
             reachability_confidence: 0,
             public_entry: false,
@@ -63,6 +70,7 @@ impl NetworkStatus {
         self.reserved_relays.clear();
         self.listeners.clear();
         self.routes.clear();
+        self.discovered_peers.clear();
         self.reachability = NetworkReachability::Unreported;
         self.reachability_confidence = 0;
         self.public_entry = false;
@@ -114,11 +122,44 @@ impl NetworkStatus {
                 self.last_route_failure = failure;
                 changed
             }
+            NetworkEvent::DiscoveryCandidate {
+                peer_id,
+                kind,
+                address,
+                state,
+            } => {
+                let key = (peer_id.clone(), *kind, *address);
+                match state {
+                    DiscoveryCandidateState::Discovered => {
+                        if self.discovered_peers.contains_key(&key)
+                            || self.discovered_peers.len() >= 128
+                        {
+                            false
+                        } else {
+                            self.discovered_peers.insert(key, *state);
+                            true
+                        }
+                    }
+                    DiscoveryCandidateState::Expired => {
+                        self.discovered_peers.insert(key, *state).as_ref() != Some(state)
+                    }
+                }
+            }
             _ => false,
         };
         if changed {
             self.report();
         }
+    }
+
+    pub(super) fn note_admitted(&mut self, peer_id: PeerId) {
+        self.routes.insert(peer_id, RouteState::Direct);
+        self.report();
+    }
+
+    pub(super) fn note_disconnected(&mut self, peer_id: &PeerId) {
+        self.routes.remove(peer_id);
+        self.report();
     }
 
     pub(super) fn report(&self) {
@@ -138,6 +179,30 @@ impl NetworkStatus {
                 RouteState::Failed => failed_routes += 1,
             }
         }
+        let mut discovered_peers = self
+            .discovered_peers
+            .iter()
+            .map(|((peer_id, kind, address), state)| NetworkDiscoveredPeer {
+                peer_id: bs58::encode(peer_id.as_bytes()).into_string(),
+                transport: match kind {
+                    TransportKind::Tcp => "tcp",
+                    TransportKind::Quic => "quic",
+                }
+                .to_owned(),
+                address: address.to_string(),
+                state: match state {
+                    DiscoveryCandidateState::Discovered => "discovered",
+                    DiscoveryCandidateState::Expired => "expired",
+                }
+                .to_owned(),
+            })
+            .collect::<Vec<_>>();
+        discovered_peers.sort_by(|left, right| {
+            left.peer_id
+                .cmp(&right.peer_id)
+                .then_with(|| left.transport.cmp(&right.transport))
+                .then_with(|| left.address.cmp(&right.address))
+        });
         let _ = self.store.report_network_snapshot(NetworkReport {
             runtime: self.runtime,
             relay_only: self.relay_only,
@@ -154,6 +219,7 @@ impl NetworkStatus {
             negotiating_routes,
             failed_routes,
             last_route_failure: self.last_route_failure,
+            discovered_peers,
         });
     }
 }
@@ -238,6 +304,12 @@ mod tests {
             kind: TransportKind::Tcp,
             address: "127.0.0.1:4001".parse().unwrap(),
         });
+        status.observe(&NetworkEvent::DiscoveryCandidate {
+            peer_id: peer(),
+            kind: TransportKind::Tcp,
+            address: "192.168.1.20:4001".parse().unwrap(),
+            state: DiscoveryCandidateState::Discovered,
+        });
         status.observe(&NetworkEvent::RelayReserved {
             relay_peer_id: relay_peer_id.clone(),
             address: vec![1, 2, 3],
@@ -281,6 +353,10 @@ mod tests {
         assert_eq!(report.relayed_routes, 1);
         assert_eq!(report.negotiating_routes, 1);
         assert_eq!(report.failed_routes, 1);
+        assert_eq!(report.discovered_peers.len(), 1);
+        assert_eq!(report.discovered_peers[0].transport, "tcp");
+        assert_eq!(report.discovered_peers[0].address, "192.168.1.20:4001");
+        assert_eq!(report.discovered_peers[0].state, "discovered");
         assert_eq!(
             report.last_route_failure,
             Some(NetworkRouteFailure::DirectUnavailable)

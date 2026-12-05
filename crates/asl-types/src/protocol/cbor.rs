@@ -9,13 +9,15 @@ use crate::{
     protocol::{
         AccountProof, Ack, Answer, AnswerStatus, Claim, ConceptRef, Constraint, ConstraintOperator,
         ContactProvenance, ContextAgreement, ContextAgreementStatus, ContextExpression,
-        ContextOffer, ContextRequest, DeviceCertificate, Expression, ExpressionLetter, Feature,
-        FetchGrant, FetchPending, FetchRequest, GroupEnvelope, GroupOperation, Hello,
-        IdentityProof, IdentityProofRequest, Intent, MAX_PAIRING_NOTE_BYTES,
-        MAX_SEMANTIC_CONTEXT_BUNDLE_BYTES, MAX_SEMANTIC_CONTEXT_DEPENDENCIES, MediaKind, Offer,
-        PairingExchange, PairingInvite, PakeAnswer, PakeConfirm, PakeReceipt, PakeStart, Profile,
-        ProtocolError, Query, ResultShape, ResultStatus, SemanticContextRef, StorageProof,
-        TypedValue, WireFrame, validate_pairing_note,
+        ContextOffer, ContextRequest, DeviceCertificate, DirectMessage, Expression, ExpressionLetter,
+        Feature, FetchGrant, FetchPending, FetchRequest, GroupEnvelope, GroupOperation, Hello,
+        IdentityProof, IdentityProofRequest, Intent, MAX_OFFLINE_BLOB_MULTIADDR_BYTES,
+        MAX_DIRECT_MESSAGE_BYTES, MAX_OFFLINE_BLOB_PROVIDERS, MAX_PAIRING_NOTE_BYTES,
+        MAX_SEMANTIC_CONTEXT_BUNDLE_BYTES,
+        MAX_SEMANTIC_CONTEXT_DEPENDENCIES, MediaKind, Multiaddr, Offer, OfflineBlobProvider,
+        OfflineBlobReference, PairingExchange, PairingInvite, PakeAnswer, PakeConfirm, PakeReceipt,
+        PakeStart, Profile, ProtocolError, Query, ResultShape, ResultStatus, SemanticContextRef,
+        StorageProof, TypedValue, WireFrame, validate_pairing_note,
     },
 };
 
@@ -577,7 +579,7 @@ fn group_operation_code(value: GroupOperation) -> u64 {
 }
 
 fn decode_hello(mut fields: Fields) -> Result<WireFrame, AslError> {
-    check_keys(&fields, &[2, 3, 4, 5, 6, 7, 8])?;
+    check_keys(&fields, &[2, 3, 4, 5, 6, 7, 8, 9])?;
     let message_id = Id128(fixed_bytes::<16>(take(&mut fields, 2)?)?);
     let agent_id = AgentId(fixed_bytes::<32>(take(&mut fields, 3)?)?);
     let peer_id = peer_id(take(&mut fields, 4)?)?;
@@ -588,6 +590,9 @@ fn decode_hello(mut fields: Fields) -> Result<WireFrame, AslError> {
         .into_iter()
         .map(feature)
         .collect::<Result<Vec<_>, _>>()?;
+    let signed_directory = take_optional(&mut fields, 9)
+        .map(|value| byte_string(value, 1, MAX_SIGNED_DIRECTORY_BYTES))
+        .transpose()?;
     finish(fields)?;
     if major != 1
         || device_certificate.agent_id != agent_id
@@ -607,6 +612,7 @@ fn decode_hello(mut fields: Fields) -> Result<WireFrame, AslError> {
         major,
         minor,
         features,
+        signed_directory,
     }))
 }
 
@@ -685,7 +691,7 @@ fn decode_answer(mut fields: Fields) -> Result<WireFrame, AslError> {
 }
 
 fn decode_offer(mut fields: Fields) -> Result<WireFrame, AslError> {
-    check_keys(&fields, &[2, 3, 4, 5, 6, 7, 8, 9, 10])?;
+    check_keys(&fields, &[2, 3, 4, 5, 6, 7, 8, 9, 10, 11])?;
     let message_id = Id128(fixed_bytes::<16>(take(&mut fields, 2)?)?);
     let root_task_id = Id128(fixed_bytes::<16>(take(&mut fields, 3)?)?);
     let content_id = Hash32(fixed_bytes::<32>(take(&mut fields, 4)?)?);
@@ -698,6 +704,9 @@ fn decode_offer(mut fields: Fields) -> Result<WireFrame, AslError> {
         .transpose()?;
     let source_room_id = take_optional(&mut fields, 10)
         .map(|value| fixed_bytes::<32>(value).map(Hash32))
+        .transpose()?;
+    let offline_blob_reference = take_optional(&mut fields, 11)
+        .map(decode_offline_blob_reference)
         .transpose()?;
     finish(fields)?;
     if file_size > MAX_FILE_SIZE
@@ -717,7 +726,58 @@ fn decode_offer(mut fields: Fields) -> Result<WireFrame, AslError> {
         expires_at_ms,
         logical_group_id,
         source_room_id,
+        offline_blob_reference,
     }))
+}
+
+fn decode_offline_blob_provider(value: Value) -> Result<OfflineBlobProvider, AslError> {
+    let mut fields = fields(value)?;
+    check_keys(&fields, &[0, 1])?;
+    let peer_id = peer_id(take(&mut fields, 0)?)?;
+    let multiaddr = match take(&mut fields, 1)? {
+        Value::Text(address)
+            if !address.is_empty() && address.len() <= MAX_OFFLINE_BLOB_MULTIADDR_BYTES =>
+        {
+            let parsed: Multiaddr = address.parse().map_err(|_| AslError::InvalidMessage)?;
+            if parsed.to_string() != address {
+                return invalid();
+            }
+            parsed
+        }
+        _ => return invalid(),
+    };
+    finish(fields)?;
+    Ok(OfflineBlobProvider { peer_id, multiaddr })
+}
+
+fn decode_offline_blob_reference(value: Value) -> Result<OfflineBlobReference, AslError> {
+    let mut fields = fields(value)?;
+    check_keys(&fields, &[0, 1, 2, 3, 4, 5])?;
+    let blob_id = Hash32(fixed_bytes::<32>(take(&mut fields, 0)?)?);
+    let encryption_key = fixed_bytes::<32>(take(&mut fields, 1)?)?;
+    let nonce_prefix = fixed_bytes::<16>(take(&mut fields, 2)?)?;
+    let retention_until_ms = as_u64(take(&mut fields, 3)?)?;
+    let encrypted_manifest_shard_count = bounded_uint(take(&mut fields, 4)?, u16::MAX as u64)?;
+    let providers = array(take(&mut fields, 5)?, MAX_OFFLINE_BLOB_PROVIDERS)?
+        .into_iter()
+        .map(decode_offline_blob_provider)
+        .collect::<Result<Vec<_>, _>>()?;
+    finish(fields)?;
+    if retention_until_ms == 0
+        || retention_until_ms > MAX_TIME_MS
+        || encrypted_manifest_shard_count == 0
+        || providers.is_empty()
+    {
+        return invalid();
+    }
+    Ok(OfflineBlobReference {
+        blob_id,
+        encryption_key,
+        nonce_prefix,
+        retention_until_ms,
+        encrypted_manifest_shard_count,
+        providers,
+    })
 }
 
 fn decode_fetch_request(mut fields: Fields) -> Result<WireFrame, AslError> {
@@ -809,6 +869,7 @@ fn decode_error_code(value: u8) -> Result<ErrorCode, AslError> {
         15 => Ok(ErrorCode::RelayCapacity),
         16 => Ok(ErrorCode::Cancelled),
         17 => Ok(ErrorCode::InternalError),
+        18 => Ok(ErrorCode::ContactNotPaired),
         _ => invalid(),
     }
 }
@@ -832,6 +893,7 @@ fn encode_error_code(value: ErrorCode) -> u64 {
         ErrorCode::RelayCapacity => 15,
         ErrorCode::Cancelled => 16,
         ErrorCode::InternalError => 17,
+        ErrorCode::ContactNotPaired => 18,
     }
 }
 
@@ -1183,6 +1245,31 @@ fn decode_group_envelope(mut fields: Fields) -> Result<WireFrame, AslError> {
     }))
 }
 
+fn decode_direct_message(mut fields: Fields) -> Result<WireFrame, AslError> {
+    check_keys(&fields, &[2, 3, 4, 5])?;
+    let message_id = Id128(fixed_bytes(take(&mut fields, 2)?)?);
+    let created_at_ms = as_u64(take(&mut fields, 3)?)?;
+    let expires_at_ms = as_u64(take(&mut fields, 4)?)?;
+    let text = match take(&mut fields, 5)? {
+        Value::Text(text) if !text.is_empty() && text.len() <= MAX_DIRECT_MESSAGE_BYTES => text,
+        _ => return invalid(),
+    };
+    finish(fields)?;
+    if message_id.0 == [0; 16]
+        || created_at_ms > expires_at_ms
+        || expires_at_ms == 0
+        || expires_at_ms > MAX_TIME_MS
+    {
+        return invalid();
+    }
+    Ok(WireFrame::DirectMessage(DirectMessage {
+        message_id,
+        created_at_ms,
+        expires_at_ms,
+        text,
+    }))
+}
+
 fn decode_expression(mut fields: Fields) -> Result<WireFrame, AslError> {
     check_keys(&fields, &[2, 3, 4, 5, 6])?;
     let message_id = Id128(fixed_bytes(take(&mut fields, 2)?)?);
@@ -1417,6 +1504,7 @@ fn frame_kind(frame: &WireFrame) -> u64 {
         WireFrame::PairingInvite(_) => 11,
         WireFrame::PairingExchange(_) => 12,
         WireFrame::GroupEnvelope(_) => 13,
+        WireFrame::DirectMessage(_) => 24,
         WireFrame::Expression(_) => 15,
         WireFrame::ContextRequest(_) => 16,
         WireFrame::ContextOffer(_) => 17,
@@ -1431,7 +1519,7 @@ fn frame_kind(frame: &WireFrame) -> u64 {
 
 fn frame_limit(kind: u64) -> usize {
     match kind {
-        0..=8 | 14..=23 => MAX_CONTROL_FRAME_BYTES,
+        0..=8 | 14..=24 => MAX_CONTROL_FRAME_BYTES,
         9..=10 | 13 => MAX_EXTENDED_FRAME_BYTES,
         11..=12 => MAX_PAIRING_FRAME_BYTES,
         _ => 0,
@@ -1446,7 +1534,7 @@ pub fn decode_frame(bytes: &[u8]) -> Result<WireFrame, AslError> {
     if version != 1 {
         return Err(AslError::IncompatibleVersion);
     }
-    let kind = bounded_uint::<u8>(take(&mut fields, 1)?, 23)?;
+    let kind = bounded_uint::<u8>(take(&mut fields, 1)?, 24)?;
     let frame = match kind {
         0 => decode_hello(fields)?,
         1 => decode_query(fields)?,
@@ -1472,6 +1560,7 @@ pub fn decode_frame(bytes: &[u8]) -> Result<WireFrame, AslError> {
         21 => decode_pake_answer(fields)?,
         22 => decode_pake_confirm(fields)?,
         23 => decode_pake_receipt(fields)?,
+        24 => decode_direct_message(fields)?,
         _ => return invalid(),
     };
     if bytes.len() > frame_limit(u64::from(kind)) {
@@ -1483,24 +1572,29 @@ pub fn decode_frame(bytes: &[u8]) -> Result<WireFrame, AslError> {
 fn encode_value(frame: &WireFrame) -> Value {
     let mut entries = vec![(0, uint(1)), (1, uint(frame_kind(frame)))];
     match frame {
-        WireFrame::Hello(value) => entries.extend([
-            (2, Value::Bytes(value.message_id.0.to_vec())),
-            (3, Value::Bytes(value.agent_id.0.to_vec())),
-            (4, Value::Bytes(value.peer_id.as_bytes().to_vec())),
-            (5, device_certificate_value(&value.device_certificate)),
-            (6, uint(u64::from(value.major))),
-            (7, uint(u64::from(value.minor))),
-            (
-                8,
-                Value::Array(
-                    value
-                        .features
-                        .iter()
-                        .map(|feature| uint(feature_code(*feature)))
-                        .collect(),
+        WireFrame::Hello(value) => {
+            entries.extend([
+                (2, Value::Bytes(value.message_id.0.to_vec())),
+                (3, Value::Bytes(value.agent_id.0.to_vec())),
+                (4, Value::Bytes(value.peer_id.as_bytes().to_vec())),
+                (5, device_certificate_value(&value.device_certificate)),
+                (6, uint(u64::from(value.major))),
+                (7, uint(u64::from(value.minor))),
+                (
+                    8,
+                    Value::Array(
+                        value
+                            .features
+                            .iter()
+                            .map(|feature| uint(feature_code(*feature)))
+                            .collect(),
+                    ),
                 ),
-            ),
-        ]),
+            ]);
+            if let Some(directory) = &value.signed_directory {
+                entries.push((9, Value::Bytes(directory.clone())));
+            }
+        }
         WireFrame::Query(value) => entries.extend([
             (2, Value::Bytes(value.message_id.0.to_vec())),
             (3, Value::Bytes(value.root_task_id.0.to_vec())),
@@ -1558,6 +1652,9 @@ fn encode_value(frame: &WireFrame) -> Value {
             }
             if let Some(room) = value.source_room_id {
                 entries.push((10, Value::Bytes(room.0.to_vec())));
+            }
+            if let Some(reference) = &value.offline_blob_reference {
+                entries.push((11, offline_blob_reference_value(reference)));
             }
         }
         WireFrame::FetchRequest(value) => {
@@ -1725,6 +1822,12 @@ fn encode_value(frame: &WireFrame) -> Value {
             (5, uint(group_operation_code(value.operation))),
             (6, Value::Bytes(value.ciphertext.clone())),
         ]),
+        WireFrame::DirectMessage(value) => entries.extend([
+            (2, Value::Bytes(value.message_id.0.to_vec())),
+            (3, uint(value.created_at_ms)),
+            (4, uint(value.expires_at_ms)),
+            (5, Value::Text(value.text.clone())),
+        ]),
         WireFrame::Expression(value) => entries.extend([
             (2, Value::Bytes(value.message_id.0.to_vec())),
             (3, Value::Bytes(value.root_task_id.0.to_vec())),
@@ -1787,6 +1890,33 @@ fn encode_value(frame: &WireFrame) -> Value {
         ]),
     }
     map(entries)
+}
+
+fn offline_blob_provider_value(provider: &OfflineBlobProvider) -> Value {
+    map([
+        (0, Value::Bytes(provider.peer_id.as_bytes().to_vec())),
+        (1, Value::Text(provider.multiaddr.to_string())),
+    ])
+}
+
+fn offline_blob_reference_value(reference: &OfflineBlobReference) -> Value {
+    map([
+        (0, Value::Bytes(reference.blob_id.0.to_vec())),
+        (1, Value::Bytes(reference.encryption_key.to_vec())),
+        (2, Value::Bytes(reference.nonce_prefix.to_vec())),
+        (3, uint(reference.retention_until_ms)),
+        (4, uint(u64::from(reference.encrypted_manifest_shard_count))),
+        (
+            5,
+            Value::Array(
+                reference
+                    .providers
+                    .iter()
+                    .map(offline_blob_provider_value)
+                    .collect(),
+            ),
+        ),
+    ])
 }
 
 pub fn encode_frame(frame: &WireFrame) -> Result<Vec<u8>, AslError> {

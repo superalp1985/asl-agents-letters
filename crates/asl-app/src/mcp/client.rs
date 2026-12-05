@@ -1,4 +1,9 @@
-use std::{io, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    io,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use asl_policy::{connect_local_pipe, connect_recovery_pipe};
 use asl_types::error::{AslError, ErrorCode};
@@ -51,6 +56,10 @@ impl Client {
 
     pub(super) fn is_recovery(&self) -> bool {
         self.recovery
+    }
+
+    pub(super) fn root(&self) -> &Path {
+        &self.root
     }
 
     pub(super) fn events(&self) -> watch::Receiver<Inbox> {
@@ -110,6 +119,16 @@ impl Client {
             }
             Request::ContactLookup(_) | Request::ContactStatus
                 if connection.capabilities["contacts_manage"] != true =>
+            {
+                Err(ErrorCode::PolicyDenied)
+            }
+            Request::SendDirectMessage(_) | Request::DirectMessageInbox(_)
+                if connection.capabilities["direct_messages"] != true =>
+            {
+                Err(ErrorCode::PolicyDenied)
+            }
+            Request::SendDirectFile(_) | Request::FetchDirectFile(_)
+                if connection.capabilities["direct_files"] != true =>
             {
                 Err(ErrorCode::PolicyDenied)
             }
@@ -182,7 +201,8 @@ impl Client {
         let permit = Arc::clone(&self.opening)
             .try_acquire_owned()
             .map_err(|_| ErrorCode::Busy)?;
-        let root = self.root.clone();
+        let root =
+            crate::paths::canonicalize_existing_root(&self.root).unwrap_or_else(|_| self.root.clone());
         let recovery = self.recovery;
         let runtime = tokio::runtime::Handle::current();
         // NTFS traversal and pipe ownership checks are synchronous. Keep the

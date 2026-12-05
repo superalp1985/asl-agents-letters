@@ -22,6 +22,10 @@ ASSET_NAMES = {
     "network_identity": "network-identity-v1.json",
     "identity_onboarding": "identity-onboarding-v1.json",
 }
+OPTIONAL_ASSET_NAMES = {
+    "network_seeds",
+    "network_seed_public_key",
+}
 
 
 class ManifestError(ValueError):
@@ -199,9 +203,16 @@ def build_manifest(
 ) -> dict[str, Any]:
     if not isinstance(network_id, str) or not network_id or len(network_id.encode("utf-8")) > 128:
         raise ManifestError("network_id must contain between 1 and 128 UTF-8 bytes")
-    required = {*PACKAGE_PLATFORMS, *ASSET_NAMES}
-    if set(files) != required:
-        raise ManifestError("manifest requires Windows, Linux tar/deb, seeds and both chain configs")
+    required = {*PACKAGE_PLATFORMS, *ASSET_NAMES.keys() - OPTIONAL_ASSET_NAMES}
+    allowed = required | OPTIONAL_ASSET_NAMES
+    if not required.issubset(files) or not set(files).issubset(allowed):
+        raise ManifestError(
+            "manifest requires Windows, Linux tar/deb, network settings and both chain configs"
+        )
+    if ("network_seeds" in files) != ("network_seed_public_key" in files):
+        raise ManifestError("network seeds and their public key must be supplied together")
+    if "network_seeds" in files and "network_settings" not in files:
+        raise ManifestError("signed network seeds require their rendered network settings")
 
     packages = []
     for name, platform in PACKAGE_PLATFORMS.items():
@@ -214,8 +225,9 @@ def build_manifest(
             package["sha256_sidecar"] = file_entry(root, sidecar)
         packages.append(package)
     assets = {
-        name: file_entry(root, files[name])
-        for name in ASSET_NAMES
+        name: file_entry(root, path)
+        for name, path in files.items()
+        if name in ASSET_NAMES
     }
     release_signatures = (
         signed_release_inventory(root, files, client_release_key_sha256)
@@ -262,8 +274,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--windows", required=True, type=Path)
     parser.add_argument("--linux-tar", required=True, type=Path)
     parser.add_argument("--linux-deb", required=True, type=Path)
-    parser.add_argument("--network-seeds", required=True, type=Path)
-    parser.add_argument("--network-seed-public-key", required=True, type=Path)
+    parser.add_argument("--network-seeds", type=Path)
+    parser.add_argument("--network-seed-public-key", type=Path)
     parser.add_argument("--network-settings", required=True, type=Path)
     parser.add_argument("--network-identity", required=True, type=Path)
     parser.add_argument("--identity-onboarding", required=True, type=Path)
@@ -278,12 +290,14 @@ def main() -> int:
         "windows": args.windows,
         "linux_tar": args.linux_tar,
         "linux_deb": args.linux_deb,
-        "network_seeds": args.network_seeds,
-        "network_seed_public_key": args.network_seed_public_key,
         "network_settings": args.network_settings,
         "network_identity": args.network_identity,
         "identity_onboarding": args.identity_onboarding,
     }
+    if args.network_seeds is not None:
+        files["network_seeds"] = args.network_seeds
+    if args.network_seed_public_key is not None:
+        files["network_seed_public_key"] = args.network_seed_public_key
     try:
         manifest = build_manifest(
             args.root,

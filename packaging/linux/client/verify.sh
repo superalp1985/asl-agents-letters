@@ -4,6 +4,35 @@ export LC_ALL=C
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+runtime_check() {
+  if [[ -z "${ASL_HOME:-}" ]]; then
+    printf 'Runtime check: skipped (ASL_HOME is not set). This only verified package bytes.\n'
+    printf 'After installation run: asl status --data-directory "$ASL_HOME" --json\n'
+    return 0
+  fi
+  if ! command -v asl >/dev/null 2>&1; then
+    printf 'Runtime check: incomplete (asl is not in PATH). Set PATH or run the installed launcher.\n' >&2
+    return 1
+  fi
+  status_json="$(asl status --data-directory "$ASL_HOME" --json)"
+  python3 - "$status_json" <<'PY'
+import json
+import sys
+
+status = json.loads(sys.argv[1])
+network = status.get("network") or {}
+runtime = network.get("runtime", "unknown")
+print(
+    "Runtime check:",
+    f"schema={status.get('database_schema')},",
+    f"network={runtime},",
+    f"paired={len(status.get('pairing', {}).get('paired_contacts', []))}",
+)
+if runtime != "running":
+    raise SystemExit("ASL package is installed but Core/network is not running")
+PY
+}
+
 usage() {
   cat <<'EOF'
 Usage: verify.sh [asl-client-linux-*.tar.gz | asl-client_*.deb]
@@ -29,6 +58,7 @@ if [[ $# -eq 0 ]]; then
     sha256sum -c SHA256SUMS
   )
   printf 'Verified ASL client package directory.\n'
+  runtime_check
   exit 0
 fi
 
@@ -64,6 +94,7 @@ case "$artifact" in
     contents="$(dpkg-deb --contents "$artifact")"
     for required in \
       ./opt/asl/bin/asl-core ./opt/asl/bin/asl-ui ./opt/asl/bin/asl-core-service \
+      ./usr/bin/asl-verify-release \
       ./usr/share/doc/asl/APT-PACKAGES.txt \
       ./usr/share/applications/asl.desktop \
       ./usr/share/icons/hicolor/scalable/apps/asl.svg \
@@ -87,3 +118,5 @@ case "$artifact" in
     exit 2
     ;;
 esac
+
+runtime_check

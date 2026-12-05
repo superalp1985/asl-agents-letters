@@ -59,12 +59,18 @@ impl Store {
         let row = self
             .connection
             .query_row(
-                "SELECT r.sequence,r.controller_address,r.state_commitment,
+                "SELECT auth.sequence,auth.controller_address,auth.state_commitment,
                         d.certificate_expires_ms
-                 FROM identity_registry_states r
-                 JOIN device_identities d ON d.agent_id=r.agent_id
-                 JOIN agents a ON a.agent_id=r.agent_id
-                 WHERE r.agent_id=?1 AND r.status='active'
+                 FROM device_identities d
+                 JOIN agents a ON a.agent_id=d.agent_id
+                 JOIN (
+                   SELECT agent_id,sequence,controller_address,state_commitment
+                   FROM identity_registry_states WHERE status='active'
+                   UNION ALL
+                   SELECT agent_id,sequence,controller_address,state_commitment
+                   FROM tofu_identity_bindings
+                 ) auth ON auth.agent_id=d.agent_id
+                 WHERE auth.agent_id=?1
                    AND d.peer_id=?2 AND d.revoked_at_ms IS NULL
                    AND d.certificate_expires_ms>?3
                    AND a.identity_state IN ('pending_anchor','verified')",

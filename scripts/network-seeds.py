@@ -19,8 +19,10 @@ import time
 MAX_FILE_BYTES = 16_384
 MAX_NODES = 32
 MAX_ADDRESSES_PER_NODE = 8
+MAX_RELAY_ADDRESSES = 8
 MAX_STRING_BYTES = 512
-ROLE_NAMES = {"bootstrap", "relay", "autonat"}
+MAX_SEED_VALIDITY_SECONDS = 30 * 24 * 60 * 60
+ROLE_NAMES = {"bootstrap", "relay", "autonat", "storage"}
 BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 ED25519_SPKI_PREFIX = bytes.fromhex("302a300506032b6570032100")
 
@@ -79,7 +81,7 @@ def base58_decode(value: str) -> bytes:
     return decoded
 
 
-def validate_payload(value: object, now_ms: int) -> dict[str, object]:
+def validate_payload(value: object, now_ms: int, require_storage: bool = False) -> dict[str, object]:
     payload = require_object(
         value,
         {"version", "network_id", "generated_at_ms", "expires_at_ms", "nodes"},
@@ -94,12 +96,14 @@ def validate_payload(value: object, now_ms: int) -> dict[str, object]:
         fail("seed timestamps must be current and expires_at_ms must follow generated_at_ms")
 
     nodes = payload["nodes"]
-    if not isinstance(nodes, list) or not 2 <= len(nodes) <= MAX_NODES:
-        fail(f"nodes must contain 2 to {MAX_NODES} entries")
+    if not isinstance(nodes, list) or not 1 <= len(nodes) <= MAX_NODES:
+        fail(f"nodes must contain 1 to {MAX_NODES} optional entries")
 
     operators: set[str] = set()
     peers: set[str] = set()
     all_addresses: set[str] = set()
+    storage_node_count = 0
+    relay_address_count = 0
     for index, raw_node in enumerate(nodes):
         node = require_object(
             raw_node,
@@ -135,12 +139,19 @@ def validate_payload(value: object, now_ms: int) -> dict[str, object]:
             or not roles
             or any(not isinstance(role, str) or role not in ROLE_NAMES for role in roles)
             or len(set(roles)) != len(roles)
-            or "bootstrap" not in roles
         ):
-            fail(f"nodes[{index}].roles must be unique V1 roles and include bootstrap")
+            fail(f"nodes[{index}].roles must be unique V1 roles")
+        if "relay" in roles:
+            relay_address_count += len(addresses)
+            if relay_address_count > MAX_RELAY_ADDRESSES:
+                fail(f"seed set exceeds the runtime's {MAX_RELAY_ADDRESSES} relay address limit")
+        if "storage" in roles:
+            if "relay" not in roles:
+                fail(f"nodes[{index}] storage role requires relay role")
+            storage_node_count += 1
 
-    if len(operators) < 2:
-        fail("production seed sets require at least two independent operator_id values")
+    if require_storage and storage_node_count == 0:
+        fail("this seed set explicitly requires an optional file-storage node")
 
     # Rebuild dictionaries in the serde struct field order used by the runtime.
     return {
@@ -158,6 +169,37 @@ def validate_payload(value: object, now_ms: int) -> dict[str, object]:
             for node in nodes
         ],
     }
+
+
+def build_payload(
+    network_id: str,
+    nodes: object,
+    now_ms: int | None = None,
+    validity_seconds: int = 7 * 24 * 60 * 60,
+) -> dict[str, object]:
+    if (
+        isinstance(validity_seconds, bool)
+        or not isinstance(validity_seconds, int)
+        or not 60 <= validity_seconds <= MAX_SEED_VALIDITY_SECONDS
+    ):
+        fail(
+            "validity_seconds must be between 60 seconds and "
+            f"{MAX_SEED_VALIDITY_SECONDS} seconds"
+        )
+    current_ms = time.time_ns() // 1_000_000 if now_ms is None else require_integer(
+        now_ms, "now_ms"
+    )
+    expires_at_ms = current_ms + validity_seconds * 1_000
+    if expires_at_ms > 2**64 - 1:
+        fail("seed expiry is outside the uint64 range")
+    payload = {
+        "version": 1,
+        "network_id": network_id,
+        "generated_at_ms": current_ms,
+        "expires_at_ms": expires_at_ms,
+        "nodes": nodes,
+    }
+    return validate_payload(payload, current_ms)
 
 
 def compact_json(value: object) -> bytes:
@@ -311,22 +353,65 @@ def sign(args: argparse.Namespace) -> None:
     print(f"Public-key SHA-256: {hashlib.sha256(raw_key).hexdigest()}")
 
 
+def prepare_payload(args: argparse.Namespace) -> None:
+    repo = Path(__file__).resolve().parent.parent
+    output = args.output.resolve()
+    if is_inside(output, repo):
+        fail("production seed payloads must stay outside the repository")
+    if output.exists() or output.is_symlink():
+        fail("refusing to overwrite seed payload output")
+    if not output.parent.is_dir():
+        fail("seed payload output parent directory must already exist")
+    document = require_object(read_json(args.nodes_file), {"nodes"}, "deployment result")
+    payload = build_payload(
+        args.network_id,
+        document["nodes"],
+        validity_seconds=args.validity_seconds,
+    )
+    with output.open("xb") as payload_file:
+        payload_file.write(compact_json(payload) + b"\n")
+    print(f"Prepared seed payload from {len(payload['nodes'])} deployed nodes: {output}")
+
+
 def verify(args: argparse.Namespace) -> None:
-    now_ms = time.time_ns() // 1_000_000
-    envelope = require_object(read_json(args.seeds), {"payload", "signature"}, "envelope")
-    payload = validate_payload(envelope["payload"], now_ms)
+    payload, raw_key = verify_seed_inputs(
+        args.seeds,
+        args.public_key_file,
+        args.network_id,
+        require_storage=args.require_storage,
+    )
+    print(f"Verified network_id: {payload['network_id']}")
+    print(f"Public-key SHA-256: {hashlib.sha256(raw_key).hexdigest()}")
+
+
+def verify_seed_inputs(
+    seeds_path: Path,
+    public_key_path: Path,
+    expected_network_id: str | None,
+    require_storage: bool = False,
+) -> tuple[dict[str, object], bytes]:
+    if not seeds_path.is_file() or seeds_path.is_symlink():
+        fail("seed envelope must be a regular non-symlink file")
+    if not public_key_path.is_file() or public_key_path.is_symlink():
+        fail("public key must be a regular non-symlink file")
+    envelope = require_object(read_json(seeds_path), {"payload", "signature"}, "envelope")
+    payload = validate_payload(
+        envelope["payload"],
+        time.time_ns() // 1_000_000,
+        require_storage=require_storage,
+    )
     signature_hex = envelope["signature"]
     if not isinstance(signature_hex, str) or not re.fullmatch(r"[0-9a-fA-F]{128}", signature_hex):
         fail("signature must be exactly 64 bytes encoded as hexadecimal")
 
-    key_text = args.public_key_file.read_text(encoding="ascii").strip()
+    key_text = public_key_path.read_text(encoding="ascii").strip()
     if not re.fullmatch(r"(?:0x)?[0-9a-fA-F]{64}", key_text):
         fail("public key file must contain one raw 32-byte Ed25519 key as hexadecimal")
     raw_key = bytes.fromhex(key_text.removeprefix("0x"))
-    if args.network_id is not None and payload["network_id"] != args.network_id:
+    if expected_network_id is not None and payload["network_id"] != expected_network_id:
         fail("seed payload does not match the expected network_id")
 
-    with tempfile.TemporaryDirectory(prefix=".asl-seeds-", dir=args.seeds.resolve().parent) as directory:
+    with tempfile.TemporaryDirectory(prefix=".asl-seeds-", dir=seeds_path.resolve().parent) as directory:
         temporary = Path(directory)
         key_path = temporary / "public.pem"
         message_path = temporary / "payload.json"
@@ -348,8 +433,44 @@ def verify(args: argparse.Namespace) -> None:
                 str(signature_path),
             ]
         )
-    print(f"Verified network_id: {payload['network_id']}")
-    print(f"Public-key SHA-256: {hashlib.sha256(raw_key).hexdigest()}")
+    return payload, raw_key
+
+
+def network_settings_document(network_id: str, raw_key: bytes) -> dict[str, object]:
+    network_id = require_string(network_id, "network_id", 128)
+    if len(raw_key) != 32:
+        fail("network seed public key must contain exactly 32 bytes")
+    return {
+        "version": 1,
+        "address_scope": "hybrid",
+        "listen_on_interfaces": True,
+        "tcp_port": 4001,
+        "quic_port": 4002,
+        "auto_connect_authorized": False,
+        "disconnected_peers": [],
+        "relay_addresses": [],
+        "storage_addresses": [],
+        "bootstrap_multiaddrs": [],
+        "network_seed_public_key": raw_key.hex(),
+        "network_seed_network_id": network_id,
+        "loopback_groups": True,
+    }
+
+
+def render_settings(args: argparse.Namespace) -> None:
+    payload, raw_key = verify_seed_inputs(
+        args.seeds,
+        args.public_key_file,
+        args.network_id,
+        require_storage=False,
+    )
+    settings = network_settings_document(str(payload["network_id"]), raw_key)
+    encoded = json.dumps(settings, separators=(",", ":"), ensure_ascii=True).encode("ascii") + b"\n"
+    if args.output.exists() or args.output.is_symlink():
+        fail("refusing to overwrite network settings output")
+    with args.output.open("xb") as output:
+        output.write(encoded)
+    print(f"Network settings: {args.output}")
 
 
 def parse_args() -> argparse.Namespace:
@@ -363,11 +484,36 @@ def parse_args() -> argparse.Namespace:
     sign_parser.add_argument("--public-key-output", required=True, type=Path)
     sign_parser.set_defaults(run=sign)
 
+    payload_parser = commands.add_parser(
+        "prepare-payload",
+        help="create timestamps and validate deployed-node records for signing",
+    )
+    payload_parser.add_argument("--nodes-file", required=True, type=Path)
+    payload_parser.add_argument("--network-id", required=True)
+    payload_parser.add_argument(
+        "--validity-seconds",
+        type=int,
+        default=7 * 24 * 60 * 60,
+    )
+    payload_parser.add_argument("--output", required=True, type=Path)
+    payload_parser.set_defaults(run=prepare_payload)
+
     verify_parser = commands.add_parser("verify", help="verify a V1 seed envelope offline")
     verify_parser.add_argument("--seeds", required=True, type=Path)
     verify_parser.add_argument("--public-key-file", required=True, type=Path)
     verify_parser.add_argument("--network-id")
+    verify_parser.add_argument("--require-storage", action="store_true")
     verify_parser.set_defaults(run=verify)
+
+    settings_parser = commands.add_parser(
+        "render-settings",
+        help="verify signed seeds and render Hybrid first-run settings with authorization disabled",
+    )
+    settings_parser.add_argument("--seeds", required=True, type=Path)
+    settings_parser.add_argument("--public-key-file", required=True, type=Path)
+    settings_parser.add_argument("--network-id", required=True)
+    settings_parser.add_argument("--output", required=True, type=Path)
+    settings_parser.set_defaults(run=render_settings)
     return parser.parse_args()
 
 

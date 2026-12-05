@@ -11,6 +11,11 @@ allow_dirty=0
 build_deb=1
 keep_symbols="${ASL_CLIENT_KEEP_SYMBOLS:-0}"
 apt_deps_dir="${ASL_CLIENT_APT_DEPS_DIR:-}"
+network_seeds=""
+network_seed_public_key=""
+network_seed_network_id=""
+network_identity_config=""
+identity_onboarding_config=""
 
 usage() {
   cat <<'EOF'
@@ -27,6 +32,15 @@ Options:
   --allow-dirty          Permit a non-release build from a dirty worktree
   --no-deb               Build only the tar.gz package
   --apt-deps-dir DIR     Bundle pre-downloaded Ubuntu .deb dependencies from DIR
+  --network-seeds FILE   Include a signed bootstrap/relay seed set
+  --network-seed-public-key FILE
+                         Pin the raw 32-byte Ed25519 seed verification key
+  --network-seed-network-id ID
+                         Expected network ID for the signed seed set
+  --network-identity-config FILE
+                         Pin the network's chain registry and RPC trust config
+  --identity-onboarding-config FILE
+                         Pin the authorized transaction submission route
   --keep-symbols         Do not run strip on copied executables
   -h, --help             Show this help
 
@@ -64,6 +78,31 @@ while [[ $# -gt 0 ]]; do
     --apt-deps-dir)
       [[ $# -ge 2 ]] || { usage >&2; exit 2; }
       apt_deps_dir="$2"
+      shift 2
+      ;;
+    --network-seeds)
+      [[ $# -ge 2 ]] || { usage >&2; exit 2; }
+      network_seeds="$2"
+      shift 2
+      ;;
+    --network-seed-public-key)
+      [[ $# -ge 2 ]] || { usage >&2; exit 2; }
+      network_seed_public_key="$2"
+      shift 2
+      ;;
+    --network-seed-network-id)
+      [[ $# -ge 2 ]] || { usage >&2; exit 2; }
+      network_seed_network_id="$2"
+      shift 2
+      ;;
+    --network-identity-config)
+      [[ $# -ge 2 ]] || { usage >&2; exit 2; }
+      network_identity_config="$2"
+      shift 2
+      ;;
+    --identity-onboarding-config)
+      [[ $# -ge 2 ]] || { usage >&2; exit 2; }
+      identity_onboarding_config="$2"
       shift 2
       ;;
     --keep-symbols)
@@ -136,6 +175,36 @@ for command in cargo rustc python3 git tar gzip sha256sum install; do
     exit 1
   }
 done
+has_network_seeds=0
+if [[ -n "$network_seeds" || -n "$network_seed_public_key" || -n "$network_seed_network_id" ]]; then
+  [[ -n "$network_seeds" && -n "$network_seed_public_key" && -n "$network_seed_network_id" ]] \
+    || { printf 'Pass --network-seeds, --network-seed-public-key, and --network-seed-network-id together.\n' >&2; exit 2; }
+  [[ -f "$network_seeds" && ! -L "$network_seeds" && -f "$network_seed_public_key" && ! -L "$network_seed_public_key" ]] \
+    || { printf 'Network seed inputs must be regular non-symlink files.\n' >&2; exit 1; }
+  network_seeds="$(realpath -e -- "$network_seeds")"
+  network_seed_public_key="$(realpath -e -- "$network_seed_public_key")"
+  repo_real="$(realpath -e -- "$repo")"
+  case "$network_seeds" in "$repo_real"/*) printf 'Network seed inputs must stay outside the repository.\n' >&2; exit 1 ;; esac
+  case "$network_seed_public_key" in "$repo_real"/*) printf 'Network seed inputs must stay outside the repository.\n' >&2; exit 1 ;; esac
+  python3 "$repo/scripts/network-seeds.py" verify \
+    --seeds "$network_seeds" \
+    --public-key-file "$network_seed_public_key" \
+    --network-id "$network_seed_network_id"
+  has_network_seeds=1
+fi
+has_identity_configs=0
+if [[ -n "$network_identity_config" || -n "$identity_onboarding_config" ]]; then
+  [[ -n "$network_identity_config" && -n "$identity_onboarding_config" ]] \
+    || { printf 'Pass --network-identity-config and --identity-onboarding-config together.\n' >&2; exit 2; }
+  [[ -f "$network_identity_config" && ! -L "$network_identity_config" && -f "$identity_onboarding_config" && ! -L "$identity_onboarding_config" ]] \
+    || { printf 'Network identity configuration inputs must be regular non-symlink files.\n' >&2; exit 1; }
+  network_identity_config="$(realpath -e -- "$network_identity_config")"
+  identity_onboarding_config="$(realpath -e -- "$identity_onboarding_config")"
+  repo_real="$(realpath -e -- "$repo")"
+  case "$network_identity_config" in "$repo_real"/*) printf 'Network identity configuration inputs must stay outside the repository.\n' >&2; exit 1 ;; esac
+  case "$identity_onboarding_config" in "$repo_real"/*) printf 'Onboarding configuration inputs must stay outside the repository.\n' >&2; exit 1 ;; esac
+  has_identity_configs=1
+fi
 if (( build_deb )) && ! command -v dpkg-deb >/dev/null 2>&1; then
   printf 'dpkg-deb is required for the .deb artifact; install dpkg-dev or pass --no-deb.\n' >&2
   exit 1
@@ -174,16 +243,19 @@ if [[ ! "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; th
   exit 1
 fi
 
+source_dirty=false
 if git -C "$repo" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   release_epoch="${SOURCE_DATE_EPOCH:-$(git -C "$repo" show -s --format=%ct HEAD)}"
   commit="$(git -C "$repo" rev-parse HEAD)"
-  if [[ "${ASL_RELEASE_ALLOW_DIRTY:-0}" != "1" && "$allow_dirty" -ne 1 ]]; then
-    if [[ -n "$(git -C "$repo" status --porcelain --untracked-files=normal)" ]]; then
+  if [[ -n "$(git -C "$repo" status --porcelain --untracked-files=normal)" ]]; then
+    source_dirty=true
+    if [[ "${ASL_RELEASE_ALLOW_DIRTY:-0}" != "1" && "$allow_dirty" -ne 1 ]]; then
       printf 'Release packages require a clean worktree. Use --allow-dirty only for local test packages.\n' >&2
       exit 1
     fi
   fi
 else
+  source_dirty=true
   if [[ "${ASL_RELEASE_ALLOW_DIRTY:-0}" != "1" && "$allow_dirty" -ne 1 ]]; then
     printf 'A source archive build requires --allow-dirty and ASL_RELEASE_COMMIT.\n' >&2
     exit 1
@@ -266,6 +338,60 @@ mkdir -p \
   "$payload/systemd" \
   "$payload/apt-deps"
 
+if (( has_network_seeds )); then
+  seed_key_text="$(tr -d '\r\n' < "$network_seed_public_key")"
+  seed_validator_args=(
+    run
+    --manifest-path "$repo/Cargo.toml"
+    --package asl-app
+    --bin asl-core
+    --locked
+  )
+  if (( offline )); then
+    seed_validator_args+=(--offline)
+  fi
+  seed_validator_args+=(
+    --
+    --validate-network-seeds
+    "$network_seeds"
+    "$seed_key_text"
+    "$network_seed_network_id"
+  )
+  cargo "${seed_validator_args[@]}"
+
+  mkdir -p "$payload/bin/assets"
+  install -m 0644 "$network_seeds" "$payload/bin/assets/network-seeds.json"
+  install -m 0644 "$network_seed_public_key" "$payload/bin/assets/network-seeds.public-key.hex"
+  python3 "$repo/scripts/network-seeds.py" render-settings \
+    --seeds "$payload/bin/assets/network-seeds.json" \
+    --public-key-file "$payload/bin/assets/network-seeds.public-key.hex" \
+    --network-id "$network_seed_network_id" \
+    --output "$payload/bin/assets/network-settings-v1.json"
+fi
+if (( has_identity_configs )); then
+  mkdir -p "$payload/bin/assets"
+  install -m 0644 "$network_identity_config" "$payload/bin/assets/network-identity-v1.json"
+  install -m 0644 "$identity_onboarding_config" "$payload/bin/assets/identity-onboarding-v1.json"
+  validator_args=(
+    run
+    --manifest-path "$repo/Cargo.toml"
+    --package asl-app
+    --bin asl-core
+    --release
+    --locked
+  )
+  if (( offline )); then
+    validator_args+=(--offline)
+  fi
+  validator_args+=(
+    --
+    --validate-network-configuration
+    "$payload/bin/assets/network-identity-v1.json"
+    "$payload/bin/assets/identity-onboarding-v1.json"
+  )
+  cargo "${validator_args[@]}"
+fi
+
 for executable in "${executables[@]}"; do
   source="$binary_dir/$executable"
   if [[ ! -f "$source" || -L "$source" || ! -x "$source" ]]; then
@@ -290,7 +416,14 @@ install -m 0755 "$repo/packaging/linux/client/install-deps.sh" "$package_root/in
 for tool in install.sh uninstall.sh upgrade.sh verify.sh client-common.sh release_archive.py; do
   install -m 0755 "$repo/packaging/linux/client/$tool" "$package_root/$tool"
 done
+install -m 0755 "$repo/packaging/linux/verify-release.sh" "$package_root/verify-release.sh"
 install -m 0644 "$repo/packaging/linux/client/README.md" "$package_root/README.md"
+install -m 0644 "$repo/packaging/linux/client/CHANGELOG.md" "$package_root/CHANGELOG.md"
+install -m 0644 "$repo/packaging/linux/client/ACCEPTANCE-SELFTEST.md" "$package_root/ACCEPTANCE-SELFTEST.md"
+install -m 0644 "$repo/packaging/linux/client/HEADLESS-A2A.md" "$package_root/HEADLESS-A2A.md"
+install -m 0644 "$repo/packaging/linux/client/AGENT-PROMPT-UBUNTU-NETWORK-ACCEPTANCE.md" "$package_root/AGENT-PROMPT-UBUNTU-NETWORK-ACCEPTANCE.md"
+install -m 0644 "$repo/packaging/linux/client/CHAIN-IDENTITY-DEPLOYMENT-UBUNTU.md" "$package_root/CHAIN-IDENTITY-DEPLOYMENT-UBUNTU.md"
+install -m 0644 "$repo/packaging/linux/client/VERIFY-RELEASE.md" "$package_root/VERIFY-RELEASE.md"
 install -m 0644 "$repo/LICENSE" "$package_root/LICENSE"
 
 if [[ -n "$apt_deps_dir" ]]; then
@@ -317,14 +450,15 @@ fi
 python3 "${notice_args[@]}"
 
 python3 - "$package_root/BUILD-INFO.json" "$version" "$commit" "$target" "$arch" \
-  "$release_epoch" "$build_time" "$glibc_baseline" <<'PY'
+  "$release_epoch" "$build_time" "$glibc_baseline" "$source_dirty" <<'PY'
 import json
 import pathlib
 import sys
 
-destination, version, commit, target, arch, source_epoch, build_time, glibc_baseline = sys.argv[1:]
+destination, version, commit, target, arch, source_epoch, build_time, glibc_baseline, source_dirty = sys.argv[1:]
 payload = {
     "format_version": 1,
+    "package_format_version": 2,
     "product": "asl-client",
     "version": version,
     "git_commit": commit,
@@ -333,8 +467,10 @@ payload = {
     "source_date_epoch": int(source_epoch),
     "source_date": build_time,
     "glibc_baseline": glibc_baseline,
+    "source_dirty": source_dirty == "true",
     "desktop": "eframe/egui",
 }
+payload["release_id"] = f"{version}-{commit[:12]}" + ("-dirty" if payload["source_dirty"] else "")
 pathlib.Path(destination).write_text(
     json.dumps(payload, indent=2, sort_keys=True) + "\n",
     encoding="utf-8",
@@ -425,6 +561,17 @@ if (( build_deb )); then
     install -m 0755 "$payload/bin/$executable" "$deb_root/opt/asl/bin/$executable"
     ln -s "../../opt/asl/bin/$executable" "$deb_root/usr/bin/$executable"
   done
+  if (( has_network_seeds )); then
+    install -d -m 0755 "$deb_root/opt/asl/bin/assets"
+    install -m 0644 "$payload/bin/assets/network-seeds.json" "$deb_root/opt/asl/bin/assets/network-seeds.json"
+    install -m 0644 "$payload/bin/assets/network-seeds.public-key.hex" "$deb_root/opt/asl/bin/assets/network-seeds.public-key.hex"
+    install -m 0644 "$payload/bin/assets/network-settings-v1.json" "$deb_root/opt/asl/bin/assets/network-settings-v1.json"
+  fi
+  if (( has_identity_configs )); then
+    install -d -m 0755 "$deb_root/opt/asl/bin/assets"
+    install -m 0644 "$payload/bin/assets/network-identity-v1.json" "$deb_root/opt/asl/bin/assets/network-identity-v1.json"
+    install -m 0644 "$payload/bin/assets/identity-onboarding-v1.json" "$deb_root/opt/asl/bin/assets/identity-onboarding-v1.json"
+  fi
 
   escaped_replacement() {
     printf '%s' "$1" | sed 's/[\\&|]/\\&/g'
@@ -465,10 +612,11 @@ if (( build_deb )); then
   install -m 0644 "$payload/config/asl.env.example" "$deb_root/etc/xdg/asl/asl.env"
   printf '/etc/xdg/asl/asl.env\n' > "$deb_root/DEBIAN/conffiles"
 
-  for document in README.md LICENSE THIRD-PARTY.txt sbom.cdx.json MPL-SOURCES.zip \
-    BUILD-INFO.json APT-DEPENDENCIES.txt APT-PACKAGES.txt install-deps.sh; do
+  for document in README.md CHANGELOG.md ACCEPTANCE-SELFTEST.md HEADLESS-A2A.md AGENT-PROMPT-UBUNTU-NETWORK-ACCEPTANCE.md CHAIN-IDENTITY-DEPLOYMENT-UBUNTU.md LICENSE THIRD-PARTY.txt sbom.cdx.json MPL-SOURCES.zip \
+    BUILD-INFO.json APT-DEPENDENCIES.txt APT-PACKAGES.txt VERIFY-RELEASE.md install-deps.sh; do
     install -m 0644 "$package_root/$document" "$deb_root/usr/share/doc/asl/$document"
   done
+  install -m 0755 "$package_root/verify-release.sh" "$deb_root/usr/bin/asl-verify-release"
   install -m 0644 "$package_root/LICENSE" "$deb_root/usr/share/doc/asl/copyright"
   (
     cd "$deb_root"
@@ -544,6 +692,7 @@ EOF
   deb_contents="$(dpkg-deb --contents "$temporary_deb")"
   grep -Fq './opt/asl/bin/asl-ui' <<<"$deb_contents"
   grep -Fq './opt/asl/bin/asl-core-service' <<<"$deb_contents"
+  grep -Fq './usr/bin/asl-verify-release' <<<"$deb_contents"
   grep -Fq './usr/share/applications/asl.desktop' <<<"$deb_contents"
   deb_check_root="$stage/deb-check"
   dpkg-deb --extract "$temporary_deb" "$deb_check_root"

@@ -72,11 +72,12 @@ impl StoredSnapshotReader {
 impl SnapshotBroker {
     /// `home` is the provisioned, private application root, not a shared grant.
     pub fn open(home: &Path) -> Result<Self, AslError> {
-        let pin = PinnedHome::open(home)?;
+        let home = asl_policy::paths::canonicalize_existing_local_path(home)?;
+        let pin = PinnedHome::open(&home)?;
         let store = open_store(&home.join("state").join("asl.sqlite3"))?;
         let mut broker = Self {
             store,
-            home: home.to_owned(),
+            home,
             _pin: pin,
             reconcile_stop: None,
             document_text_extractor: None,

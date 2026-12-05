@@ -21,11 +21,17 @@ REQUIRED_FILES = {
     "APT-PACKAGES.txt",
     "APT-DEPENDENCIES.txt",
     "BUILD-INFO.json",
+    "ACCEPTANCE-SELFTEST.md",
+    "AGENT-PROMPT-UBUNTU-NETWORK-ACCEPTANCE.md",
+    "CHAIN-IDENTITY-DEPLOYMENT-UBUNTU.md",
+    "CHANGELOG.md",
+    "HEADLESS-A2A.md",
     "LICENSE",
     "MPL-SOURCES.zip",
     "README.md",
     "SHA256SUMS",
     "THIRD-PARTY.txt",
+    "VERIFY-RELEASE.md",
     "client-common.sh",
     "install.sh",
     "install-deps.sh",
@@ -46,11 +52,21 @@ REQUIRED_FILES = {
     "sbom.cdx.json",
     "uninstall.sh",
     "upgrade.sh",
+    "verify-release.sh",
     "verify.sh",
 }
 OPTIONAL_DEPENDENCY_FILES = {
     "payload/apt-deps/DEB-SHA256SUMS",
     "payload/apt-deps/TARGET-UBUNTU.txt",
+}
+OPTIONAL_NETWORK_FILES = {
+    "payload/bin/assets/network-seeds.json",
+    "payload/bin/assets/network-seeds.public-key.hex",
+    "payload/bin/assets/network-settings-v1.json",
+}
+OPTIONAL_IDENTITY_FILES = {
+    "payload/bin/assets/network-identity-v1.json",
+    "payload/bin/assets/identity-onboarding-v1.json",
 }
 OPTIONAL_DEB_PATTERN = re.compile(r"payload/apt-deps/[A-Za-z0-9][A-Za-z0-9.+:~%_-]*\.deb")
 
@@ -76,6 +92,96 @@ def read_member(archive: tarfile.TarFile, member: tarfile.TarInfo, limit: int) -
     if len(data) > limit:
         raise ArchiveError(f"archive member exceeds the size limit: {member.name}")
     return data
+
+
+def verify_network_assets(
+    archive: tarfile.TarFile,
+    files: dict[str, tarfile.TarInfo],
+) -> None:
+    if not (files.keys() & OPTIONAL_NETWORK_FILES):
+        return
+    try:
+        seeds = json.loads(
+            read_member(archive, files["payload/bin/assets/network-seeds.json"], 16_384)
+        )
+        settings = json.loads(
+            read_member(archive, files["payload/bin/assets/network-settings-v1.json"], 16_384)
+        )
+        public_key = read_member(
+            archive, files["payload/bin/assets/network-seeds.public-key.hex"], 128
+        ).decode("ascii").strip()
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ArchiveError("signed network assets are not valid JSON/ASCII") from error
+
+    payload = seeds.get("payload") if isinstance(seeds, dict) else None
+    network_id = payload.get("network_id") if isinstance(payload, dict) else None
+    if not re.fullmatch(r"(?:0x)?[0-9a-fA-F]{64}", public_key):
+        raise ArchiveError("network seed public key is not one raw 32-byte key")
+    public_key = public_key.removeprefix("0x").lower()
+    expected_settings = {
+        "version": 1,
+        "address_scope": "hybrid",
+        "listen_on_interfaces": True,
+        "tcp_port": 4001,
+        "quic_port": 4002,
+        "auto_connect_authorized": False,
+        "disconnected_peers": [],
+        "relay_addresses": [],
+        "storage_addresses": [],
+        "bootstrap_multiaddrs": [],
+        "network_seed_public_key": public_key,
+        "network_seed_network_id": network_id,
+        "loopback_groups": True,
+    }
+    if not isinstance(network_id, str) or settings != expected_settings:
+        raise ArchiveError("network settings do not exactly pin the signed seed identity")
+
+def verify_identity_assets(
+    archive: tarfile.TarFile,
+    files: dict[str, tarfile.TarInfo],
+) -> None:
+    if not (files.keys() & OPTIONAL_IDENTITY_FILES):
+        return
+    try:
+        network_identity = json.loads(
+            read_member(
+                archive,
+                files["payload/bin/assets/network-identity-v1.json"],
+                65_536,
+            )
+        )
+        onboarding = json.loads(
+            read_member(
+                archive,
+                files["payload/bin/assets/identity-onboarding-v1.json"],
+                65_536,
+            )
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ArchiveError("chain identity assets are not valid JSON") from error
+
+    resolver = network_identity.get("resolver") if isinstance(network_identity, dict) else None
+    deployment = resolver.get("deployment") if isinstance(resolver, dict) else None
+    consensus = resolver.get("consensus") if isinstance(resolver, dict) else None
+    submission = onboarding.get("submission") if isinstance(onboarding, dict) else None
+    mode = submission.get("mode") if isinstance(submission, dict) else None
+    if (
+        not isinstance(network_identity, dict)
+        or not isinstance(onboarding, dict)
+        or network_identity.get("version") != 1
+        or not isinstance(deployment, dict)
+        or not isinstance(consensus, dict)
+        or deployment.get("version") != 1
+        or consensus.get("version") != 1
+        or not isinstance(deployment.get("chain_id"), int)
+        or isinstance(deployment.get("chain_id"), bool)
+        or consensus.get("chain_id") != deployment.get("chain_id")
+        or not isinstance(network_identity.get("http"), dict)
+        or network_identity["http"].get("version") != 1
+        or onboarding.get("version") != 1
+        or mode not in {"sponsor", "self_pay", "fallback"}
+    ):
+        raise ArchiveError("chain identity/onboarding assets are inconsistent")
 
 
 def inspect_archive(archive_path: Path) -> tuple[str, str, str, dict[str, tarfile.TarInfo], tarfile.TarFile]:
@@ -120,9 +226,20 @@ def inspect_archive(archive_path: Path) -> tuple[str, str, str, dict[str, tarfil
     optional = {
         name
         for name in files
-        if name in OPTIONAL_DEPENDENCY_FILES or OPTIONAL_DEB_PATTERN.fullmatch(name)
+        if name in OPTIONAL_DEPENDENCY_FILES
+        or name in OPTIONAL_NETWORK_FILES
+        or name in OPTIONAL_IDENTITY_FILES
+        or OPTIONAL_DEB_PATTERN.fullmatch(name)
     }
     unexpected = sorted(files.keys() - REQUIRED_FILES - optional)
+    present_network_files = files.keys() & OPTIONAL_NETWORK_FILES
+    present_identity_files = files.keys() & OPTIONAL_IDENTITY_FILES
+    if present_network_files and present_network_files != OPTIONAL_NETWORK_FILES:
+        archive.close()
+        raise ArchiveError("signed network configuration assets are incomplete")
+    if present_identity_files and present_identity_files != OPTIONAL_IDENTITY_FILES:
+        archive.close()
+        raise ArchiveError("chain identity configuration assets are incomplete")
     dependency_metadata = sorted(
         name for name in files if name.startswith("payload/apt-deps/")
     )
@@ -134,6 +251,12 @@ def inspect_archive(archive_path: Path) -> tuple[str, str, str, dict[str, tarfil
     if missing or unexpected:
         archive.close()
         raise ArchiveError(f"package file set mismatch; missing={missing}, unexpected={unexpected}")
+    try:
+        verify_network_assets(archive, files)
+        verify_identity_assets(archive, files)
+    except ArchiveError:
+        archive.close()
+        raise
     return root, match.group(1), match.group(2), files, archive
 
 
@@ -205,6 +328,7 @@ def verify_metadata(
         expected_source_date = ""
     valid = (
         build.get("format_version") == 1
+        and build.get("package_format_version") == 2
         and build.get("product") == "asl-client"
         and build.get("version") == version
         and build.get("architecture") == arch

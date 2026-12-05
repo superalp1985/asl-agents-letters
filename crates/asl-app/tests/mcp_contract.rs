@@ -35,7 +35,14 @@ fn mcp_stdio_lists_only_the_four_tools_and_requires_a_separate_local_grant() {
     names.sort_unstable();
     assert_eq!(
         names,
-        ["asl_fetch", "asl_query", "asl_result", "asl_task_status"]
+        [
+            "asl_fetch",
+            "asl_identity_show",
+            "asl_query",
+            "asl_result",
+            "asl_status",
+            "asl_task_status"
+        ]
     );
     let reply = host.call("fetch_url", json!({"url":"https://example.invalid"}));
     assert_rejected(&reply);

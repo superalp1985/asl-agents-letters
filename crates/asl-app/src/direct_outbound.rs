@@ -1068,6 +1068,7 @@ fn error_code(error: &AslError) -> ErrorCode {
         AslError::InvalidMessage => ErrorCode::InvalidMessage,
         AslError::IncompatibleVersion => ErrorCode::IncompatibleVersion,
         AslError::SandboxUnavailable => ErrorCode::SandboxUnavailable,
+        AslError::RouteUnavailable => ErrorCode::Offline,
         _ => ErrorCode::InternalError,
     }
 }

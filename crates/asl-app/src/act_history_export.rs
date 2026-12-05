@@ -129,7 +129,11 @@ mod tests {
                 })
                 .unwrap();
         }
-        let export_directory = fixture.path().join("exports");
+        let export_directory = paths
+            .dos_root()
+            .parent()
+            .unwrap()
+            .join("exports");
         std::fs::create_dir(&export_directory).unwrap();
         let destination = export_directory.join("act-history.json");
         export(&paths, &destination).unwrap();

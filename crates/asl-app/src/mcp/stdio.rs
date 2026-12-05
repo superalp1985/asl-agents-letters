@@ -10,10 +10,10 @@ use rmcp::{
     handler::server::common::schema_for_input,
     model::{
         CallToolRequestParams, CallToolResponse, CallToolResult, Implementation, JsonObject,
-        ListResourcesResult, ListToolsResult, PaginatedRequestParams, ReadResourceRequestParams,
-        ReadResourceResponse, ReadResourceResult, Resource, ResourceContents,
-        ResourceUpdatedNotificationParam, ServerCapabilities, ServerConfig, SubscribeRequestParams,
-        Tool, UnsubscribeRequestParams,
+        ListResourcesResult, ListToolsResult, MetaObject, PaginatedRequestParams,
+        ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, Resource,
+        ResourceContents, ResourceUpdatedNotificationParam, ServerCapabilities, ServerConfig,
+        SubscribeRequestParams, Tool, UnsubscribeRequestParams,
     },
     schemars::JsonSchema,
     service::{QuitReason, RequestContext},
@@ -26,11 +26,12 @@ use super::{
     client::Client,
     contract::{
         ActArgs, ActHistorySearchArgs, AgentTargetArgs, ConfirmContextArgs, ContextExpressionArgs,
-        ContextRequestArgs, EmptyArgs, ExpressionArgs, FetchArgs, GroupInviteArgs,
-        GroupInviteRequestArgs, GroupRejectJoinRequestArgs, GroupRoomArgs, GroupSetAccessArgs,
-        QueryArgs, ReceiveOfferArgs, RecoveryDownloadArgs, RecoveryDownloadDecisionArgs,
-        RecoveryEventsArgs, RecoveryQueryArgs, RenewActBudgetArgs, RenewResourceBudgetArgs,
-        Request, SendFileArgs, TaskArgs,
+        ContextRequestArgs, DirectMessageInboxArgs, EmptyArgs, ExpressionArgs, FetchArgs,
+        FetchDirectFileArgs, GroupInviteArgs, GroupInviteRequestArgs, GroupRejectJoinRequestArgs,
+        GroupRoomArgs, GroupSetAccessArgs, QueryArgs, ReceiveOfferArgs, RecoveryDownloadArgs,
+        RecoveryDownloadDecisionArgs, RecoveryEventsArgs, RecoveryQueryArgs, RenewActBudgetArgs,
+        RenewResourceBudgetArgs, Request, SendDirectFileArgs, SendDirectMessageArgs, SendFileArgs,
+        TaskArgs,
     },
 };
 
@@ -39,6 +40,8 @@ const QUERY: &str = "asl_query";
 const TASK_STATUS: &str = "asl_task_status";
 const FETCH: &str = "asl_fetch";
 const RESULT: &str = "asl_result";
+const STATUS: &str = "asl_status";
+const IDENTITY_SHOW: &str = "asl_identity_show";
 const SEND: &str = "asl_send_expression";
 const SEND_CONTEXT: &str = "asl_send_context_expression";
 const SEND_ACT: &str = "asl_send_act";
@@ -47,6 +50,10 @@ const SEND_FILE: &str = "asl_send_file";
 const ACT_HISTORY_SEARCH: &str = "asl_act_history_search";
 const CONTACT_LOOKUP: &str = "asl_contact_lookup";
 const CONTACT_STATUS: &str = "asl_contact_status";
+const SEND_MESSAGE: &str = "asl_send_message";
+const MESSAGE_INBOX: &str = "asl_message_inbox";
+const SEND_DIRECT_FILE: &str = "asl_send_direct_file";
+const FETCH_DIRECT_FILE: &str = "asl_fetch_direct_file";
 const GROUP_LIST: &str = "asl_group_list";
 const GROUP_CREATE: &str = "asl_group_create";
 const GROUP_MEMBERS: &str = "asl_group_members";
@@ -70,6 +77,401 @@ pub(super) const AGENT_EVENTS_URI: &str = "asl://agent/inbound-events";
 const GRAMMAR_URI: &str = "asl://protocol/expression-v1";
 const BOOTSTRAP_URI: &str = "asl://agent/bootstrap-v1";
 
+#[derive(Clone, Copy)]
+enum ToolMode {
+    Both,
+    Normal,
+    Recovery,
+}
+
+#[derive(Clone, Copy)]
+struct ToolSpec {
+    name: &'static str,
+    grant: &'static str,
+    description: &'static str,
+    mode: ToolMode,
+    capability: Option<&'static str>,
+    schema: fn() -> JsonObject,
+}
+
+impl ToolSpec {
+    fn available(&self, capabilities: &Value, recovery: bool) -> bool {
+        if matches!(self.mode, ToolMode::Normal) && recovery
+            || matches!(self.mode, ToolMode::Recovery) && !recovery
+        {
+            return false;
+        }
+        self.capability
+            .is_none_or(|name| capabilities[name] == true)
+    }
+}
+
+fn schema<T: JsonSchema + 'static>() -> JsonObject {
+    (*schema_for_input::<T>().expect("ASL MCP input schemas are valid")).clone()
+}
+
+const TOOL_SPECS: &[ToolSpec] = &[
+    ToolSpec {
+        name: STATUS,
+        grant: "local profile read",
+        description: "Read local profile, build, schema, identity, network runtime, peer and pairing status. This works even when Core is stopped.",
+        mode: ToolMode::Both,
+        capability: None,
+        schema: schema::<EmptyArgs>,
+    },
+    ToolSpec {
+        name: IDENTITY_SHOW,
+        grant: "local profile read",
+        description: "Return the local AgentId, PeerId, 16-digit binding code, TOFU/chain state and network state.",
+        mode: ToolMode::Both,
+        capability: None,
+        schema: schema::<EmptyArgs>,
+    },
+    ToolSpec {
+        name: QUERY,
+        grant: "ASL_MCP_SCOPE",
+        description: "Start an authorized ASL query. `query` is an object with `intent` and `result_shape`; `terms` is 1..12 `[vocabulary_id:u16, concept_id:u32]` topic pairs.",
+        mode: ToolMode::Both,
+        capability: None,
+        schema: schema::<QueryArgs>,
+    },
+    ToolSpec {
+        name: TASK_STATUS,
+        grant: "session task id",
+        description: "Get the status of an ASL task in this session.",
+        mode: ToolMode::Both,
+        capability: None,
+        schema: schema::<TaskArgs>,
+    },
+    ToolSpec {
+        name: FETCH,
+        grant: "session task id + approved offer",
+        description: "Download an offered file. To use multiple devices, include additional offers of the same content from this task.",
+        mode: ToolMode::Normal,
+        capability: None,
+        schema: schema::<FetchArgs>,
+    },
+    ToolSpec {
+        name: RESULT,
+        grant: "session task id",
+        description: "Get the final result of an ASL task in this session.",
+        mode: ToolMode::Both,
+        capability: None,
+        schema: schema::<TaskArgs>,
+    },
+    ToolSpec {
+        name: SEND,
+        grant: "ASL_MCP_EXPRESSIONS=send",
+        description: "Queue a symbolic ASL letter for an admitted agent or group. See asl://protocol/expression-v1 for syntax. This is not delivery confirmation.",
+        mode: ToolMode::Normal,
+        capability: Some("send_expression"),
+        schema: schema::<ExpressionArgs>,
+    },
+    ToolSpec {
+        name: SEND_CONTEXT,
+        grant: "ASL_MCP_EXPRESSIONS=send",
+        description: "Queue a structured expression bound to exact, locally verified semantic context digests for one admitted Agent or exact 32-byte group room. Group delivery uses MLS ContextExpression, not free text. Evaluation may remain unresolved and this is not delivery confirmation.",
+        mode: ToolMode::Normal,
+        capability: Some("send_context_expression"),
+        schema: schema::<ContextExpressionArgs>,
+    },
+    ToolSpec {
+        name: SEND_ACT,
+        grant: "ASL_MCP_EXPRESSIONS=send",
+        description: "Send one structured act inside an existing MLS conversation. Natural-language body is untrusted data and never grants authority or triggers actions.",
+        mode: ToolMode::Normal,
+        capability: Some("send_act"),
+        schema: schema::<ActArgs>,
+    },
+    ToolSpec {
+        name: SEND_SHARD_ANNOUNCEMENT,
+        grant: "ASL_MCP_EXPRESSIONS=send + ASL_MCP_GROUPS=admin",
+        description: "Submit an Inform Act without attachments to the linked MLS rooms owned by this device. The room parameter is the full root room ID. Results are reported per room.",
+        mode: ToolMode::Normal,
+        capability: Some("send_shard_announcement"),
+        schema: schema::<ActArgs>,
+    },
+    ToolSpec {
+        name: SEND_FILE,
+        grant: "ASL_MCP_GROUPS=admin",
+        description: "Offer one already-authorized local library resource to an existing MLS conversation. The offer carries only a content ID, size and bounded topic refs; the receiver must still obtain file authorization.",
+        mode: ToolMode::Normal,
+        capability: Some("send_file"),
+        schema: schema::<SendFileArgs>,
+    },
+    ToolSpec {
+        name: ACT_HISTORY_SEARCH,
+        grant: "ASL_MCP_HISTORY=read",
+        description: "Search a bounded view of local, current-user-decryptable Act history. This is a local read-only tool and does not send network messages.",
+        mode: ToolMode::Normal,
+        capability: Some("act_history"),
+        schema: schema::<ActHistorySearchArgs>,
+    },
+    ToolSpec {
+        name: CONTACT_LOOKUP,
+        grant: "ASL_MCP_CONTACTS=manage",
+        description: "Start an exact full-AgentId contact lookup through the existing authenticated DHT path. The result is a locally reviewed candidate; this tool never binds a contact or grants contact access.",
+        mode: ToolMode::Normal,
+        capability: Some("contacts_manage"),
+        schema: schema::<AgentTargetArgs>,
+    },
+    ToolSpec {
+        name: CONTACT_STATUS,
+        grant: "ASL_MCP_CONTACTS=manage",
+        description: "Read the local contact request policy, existing bindings and authenticated lookup candidates. This is read-only and grants no contact access.",
+        mode: ToolMode::Normal,
+        capability: Some("contacts_manage"),
+        schema: schema::<EmptyArgs>,
+    },
+    ToolSpec {
+        name: SEND_MESSAGE,
+        grant: "ASL_MCP_CONTACTS=manage + ASL_MCP_EXPRESSIONS=send",
+        description: "Send one bounded UTF-8 text message to an already paired and currently admitted Agent. Use target `agent:<64-lowercase-hex>`. This direct message is not an MLS Act and does not grant file access.",
+        mode: ToolMode::Normal,
+        capability: Some("direct_messages"),
+        schema: schema::<SendDirectMessageArgs>,
+    },
+    ToolSpec {
+        name: MESSAGE_INBOX,
+        grant: "ASL_MCP_CONTACTS=manage + ASL_MCP_EXPRESSIONS=send",
+        description: "Read recent persisted direct text messages in this profile. Limit is 1..500, default 50.",
+        mode: ToolMode::Normal,
+        capability: Some("direct_messages"),
+        schema: schema::<DirectMessageInboxArgs>,
+    },
+    ToolSpec {
+        name: SEND_DIRECT_FILE,
+        grant: "ASL_MCP_CONTACTS=manage + ASL_MCP_GROUPS=admin",
+        description: "Offer one locally imported, already-authorized resource directly to a paired and admitted Agent. The receiver still selects a local output path and authorizes the inbox.",
+        mode: ToolMode::Normal,
+        capability: Some("direct_files"),
+        schema: schema::<SendDirectFileArgs>,
+    },
+    ToolSpec {
+        name: FETCH_DIRECT_FILE,
+        grant: "ASL_MCP_CONTACTS=manage + ASL_MCP_GROUPS=admin",
+        description: "Fetch one currently held direct file offer into an absolute output path. The output parent becomes the authorized inbox. Returns the final byte count and SHA-256.",
+        mode: ToolMode::Normal,
+        capability: Some("direct_files"),
+        schema: schema::<FetchDirectFileArgs>,
+    },
+    ToolSpec {
+        name: GROUP_LIST,
+        grant: "ASL_MCP_GROUPS=admin",
+        description: "List local MLS rooms and pending/approved invitations. Requires explicit ASL_MCP_GROUPS=admin authorization.",
+        mode: ToolMode::Normal,
+        capability: Some("groups_admin"),
+        schema: schema::<EmptyArgs>,
+    },
+    ToolSpec {
+        name: GROUP_CREATE,
+        grant: "ASL_MCP_GROUPS=admin",
+        description: "Create a local MLS conversation. Inviting members remains a separate user-authorized action.",
+        mode: ToolMode::Normal,
+        capability: Some("groups_admin"),
+        schema: schema::<EmptyArgs>,
+    },
+    ToolSpec {
+        name: GROUP_MEMBERS,
+        grant: "ASL_MCP_GROUPS=admin",
+        description: "Read the current MLS member roles, mute flags, and owner policy for one room.",
+        mode: ToolMode::Normal,
+        capability: Some("groups_admin"),
+        schema: schema::<GroupRoomArgs>,
+    },
+    ToolSpec {
+        name: GROUP_SET_ACCESS,
+        grant: "ASL_MCP_GROUPS=admin",
+        description: "Owner-only: publish a new group policy inside MLS. Set member text/file/invite permissions, admins, and muted member devices. The policy revision advances and is enforced by receiving ASL cores.",
+        mode: ToolMode::Normal,
+        capability: Some("groups_admin"),
+        schema: schema::<GroupSetAccessArgs>,
+    },
+    ToolSpec {
+        name: GROUP_INVITE,
+        grant: "ASL_MCP_GROUPS=admin",
+        description: "Invite one admitted Agent to an existing MLS conversation. This queues a targeted invite; it does not prove acceptance.",
+        mode: ToolMode::Normal,
+        capability: Some("groups_admin"),
+        schema: schema::<GroupInviteArgs>,
+    },
+    ToolSpec {
+        name: GROUP_INVITE_REQUEST,
+        grant: "ASL_MCP_GROUPS=admin",
+        description: "Request that an admitted group owner invite this device into a room. The owner must approve locally; this does not grant membership.",
+        mode: ToolMode::Normal,
+        capability: Some("groups_admin"),
+        schema: schema::<GroupInviteRequestArgs>,
+    },
+    ToolSpec {
+        name: GROUP_REJECT_JOIN_REQUEST,
+        grant: "ASL_MCP_GROUPS=admin",
+        description: "Owner-only: reject one pending group join or rejoin request by full room and device ID. The decision is persisted locally.",
+        mode: ToolMode::Normal,
+        capability: Some("groups_admin"),
+        schema: schema::<GroupRejectJoinRequestArgs>,
+    },
+    ToolSpec {
+        name: DIRECT_OPEN,
+        grant: "ASL_MCP_GROUPS=admin",
+        description: "Create a two-person MLS conversation with one admitted Agent. The recipient still approves the targeted invitation locally.",
+        mode: ToolMode::Normal,
+        capability: Some("groups_admin"),
+        schema: schema::<AgentTargetArgs>,
+    },
+    ToolSpec {
+        name: RENEW_ACT_BUDGET,
+        grant: "ASL_MCP_GROUPS=admin",
+        description: "Add a persistent, user-authorized act message budget to one MLS conversation. Renewal is bounded and auditable.",
+        mode: ToolMode::Normal,
+        capability: Some("groups_admin"),
+        schema: schema::<RenewActBudgetArgs>,
+    },
+    ToolSpec {
+        name: RENEW_RESOURCE_BUDGET,
+        grant: "ASL_MCP_GROUPS=admin",
+        description: "Add a persistent resource budget for message bytes, model calls, CPU milliseconds, or mailbox bytes in one MLS conversation.",
+        mode: ToolMode::Normal,
+        capability: Some("groups_admin"),
+        schema: schema::<RenewResourceBudgetArgs>,
+    },
+    ToolSpec {
+        name: REQUEST_CONTEXT,
+        grant: "ASL_MCP_EXPRESSIONS=send + ASL_MCP_AGENT_PUSH=1",
+        description: "Request one exact signed semantic context from an admitted Agent or exact 32-byte group room. Group offers bind request ID, room and sender; file transfer still follows local inbox and group authorization.",
+        mode: ToolMode::Normal,
+        capability: Some("request_context"),
+        schema: schema::<ContextRequestArgs>,
+    },
+    ToolSpec {
+        name: CONFIRM_CONTEXT,
+        grant: "ASL_MCP_EXPRESSIONS=send + ASL_MCP_AGENT_PUSH=1",
+        description: "Revalidate the exact signed package graph and send a structured ContextAgreement. Direct requests use request_id; group offers require request_id plus exact room and sender.",
+        mode: ToolMode::Normal,
+        capability: Some("confirm_context"),
+        schema: schema::<ConfirmContextArgs>,
+    },
+    ToolSpec {
+        name: RECEIVE,
+        grant: "ASL_MCP_AGENT_PUSH=1",
+        description: "Select a notified incoming offer. Local inbox and approval rules still apply.",
+        mode: ToolMode::Normal,
+        capability: Some("receive_offer"),
+        schema: schema::<ReceiveOfferArgs>,
+    },
+    ToolSpec {
+        name: RECOVERY_TASK,
+        grant: "ASL_MCP_RECOVERY_KEY",
+        description: "Read the last recorded status of your own recoverable query. Does not rerun or fetch anything.",
+        mode: ToolMode::Recovery,
+        capability: Some("task_recovery"),
+        schema: schema::<TaskArgs>,
+    },
+    ToolSpec {
+        name: RECOVERY_EVENTS,
+        grant: "ASL_MCP_RECOVERY_KEY",
+        description: "Read recorded query status changes after a cursor. Start with 0 and continue with next_cursor.",
+        mode: ToolMode::Recovery,
+        capability: Some("task_recovery"),
+        schema: schema::<RecoveryEventsArgs>,
+    },
+    ToolSpec {
+        name: RECOVERY_QUERY,
+        grant: "ASL_MCP_RECOVERY_KEY",
+        description: "Submit a recoverable query once. Before sending, save a fresh 32-hex request ID, the complete request, and its UNIX millisecond retry deadline. Retry with identical arguments; a returned task ID is not confirmation of delivery.",
+        mode: ToolMode::Recovery,
+        capability: Some("recovery_query"),
+        schema: schema::<RecoveryQueryArgs>,
+    },
+    ToolSpec {
+        name: RECOVERY_RESULT,
+        grant: "ASL_MCP_RECOVERY_KEY + ASL_MCP_RECOVERY_RESULTS=1",
+        description: "Read a retained structured result from your own recoverable query. Results are stored only with the separate explicit result-retention setting.",
+        mode: ToolMode::Recovery,
+        capability: Some("recovery_results"),
+        schema: schema::<TaskArgs>,
+    },
+    ToolSpec {
+        name: RECOVERY_DOWNLOAD,
+        grant: "ASL_MCP_RECOVERY_KEY",
+        description: "Read status with resume=false or queue resumption with resume=true. Requires local approval for this existing transfer. A group transfer must still match its original membership version. Does not select files or sources.",
+        mode: ToolMode::Recovery,
+        capability: Some("recovery_download"),
+        schema: schema::<RecoveryDownloadArgs>,
+    },
+    ToolSpec {
+        name: RECOVERY_DOWNLOAD_DECISION,
+        grant: "ASL_MCP_RECOVERY_KEY",
+        description: "Read the state of a download decision shared by the local operator. Cannot approve, deny, or start a download.",
+        mode: ToolMode::Recovery,
+        capability: Some("recovery_download_decision"),
+        schema: schema::<RecoveryDownloadDecisionArgs>,
+    },
+];
+
+fn full_capabilities(recovery: bool) -> Value {
+    json!({
+        "send_expression": !recovery,
+        "send_context_expression": !recovery,
+        "send_act": !recovery,
+        "send_shard_announcement": !recovery,
+        "send_file": !recovery,
+        "groups_admin": !recovery,
+        "contacts_manage": !recovery,
+        "direct_messages": !recovery,
+        "direct_files": !recovery,
+        "act_history": !recovery,
+        "request_context": !recovery,
+        "confirm_context": !recovery,
+        "receive_offer": !recovery,
+        "task_recovery": recovery,
+        "recovery_query": recovery,
+        "recovery_results": recovery,
+        "recovery_download": recovery,
+        "recovery_download_decision": recovery,
+    })
+}
+
+fn tools_for(capabilities: &Value, recovery: bool) -> Vec<Tool> {
+    TOOL_SPECS
+        .iter()
+        .filter(|spec| spec.available(capabilities, recovery))
+        .map(|spec| {
+            let mut meta = JsonObject::new();
+            meta.insert("grant".into(), json!(spec.grant));
+            meta.insert(
+                "required_capability".into(),
+                json!(spec.capability.unwrap_or("base")),
+            );
+            meta.insert("available".into(), json!(true));
+            Tool::new(spec.name, spec.description, (spec.schema)()).with_meta(MetaObject(meta))
+        })
+        .collect()
+}
+
+fn tool_definitions() -> Vec<Tool> {
+    tools_for(&full_capabilities(false), false)
+}
+
+pub(super) fn catalog(recovery: bool) -> Vec<Value> {
+    let tools = if recovery {
+        tools_for(&full_capabilities(true), true)
+    } else {
+        tool_definitions()
+    };
+    tools
+        .into_iter()
+        .map(|tool| {
+            json!({
+                "name": tool.name,
+                "grant": tool.meta.as_ref().and_then(|meta| meta.get("grant")).cloned(),
+                "description": tool.description,
+                "inputSchema": tool.schema_as_json_value(),
+            })
+        })
+        .collect()
+}
+
 pub(super) async fn run(client: Client) -> Result<(), AslError> {
     let (input, output) = stdio();
     run_stream(client, input, output).await
@@ -81,10 +483,7 @@ pub(super) async fn run_stream(
     output: impl tokio::io::AsyncWrite + Send + Unpin + 'static,
 ) -> Result<(), AslError> {
     let mut events = client.events();
-    let server = ToolServer {
-        client,
-        tools: tool_definitions().map_err(|_| AslError::InvalidPolicyState)?,
-    };
+    let server = ToolServer { client };
     let transport =
         AsyncRwTransport::new_server(input, output).with_max_line_length(MAX_LINE_BYTES);
     let service = server
@@ -121,7 +520,6 @@ pub(super) async fn run_stream(
 
 struct ToolServer {
     client: Client,
-    tools: Vec<Tool>,
 }
 
 impl ServerHandler for ToolServer {
@@ -238,184 +636,18 @@ impl ServerHandler for ToolServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        let mut tools = self.tools.clone();
-        if self.client.is_recovery() {
-            tools.retain(|tool| tool.name != FETCH);
-        }
-        if self.client.has_key()
-            && let Ok(caps) = self.client.call(Request::LocalCapabilities).await
-        {
-            if caps["send_expression"] == true {
-                tools.push(Tool::new(SEND, "Queue a symbolic ASL letter for an admitted agent or group. See asl://protocol/expression-v1 for syntax. This is not delivery confirmation.", schema_for_input::<ExpressionArgs>().map_err(|_| invalid_arguments())?));
-            }
-            if caps["send_context_expression"] == true {
-                tools.push(Tool::new(
-                    SEND_CONTEXT,
-                    "Queue a structured expression bound to exact, locally verified semantic context digests for one admitted Agent or exact 32-byte group room. Group delivery uses MLS ContextExpression, not free text. Evaluation may remain unresolved and this is not delivery confirmation.",
-                    schema_for_input::<ContextExpressionArgs>()
-                        .map_err(|_| invalid_arguments())?,
-                ));
-            }
-            if caps["send_act"] == true {
-                tools.push(Tool::new(
-                    SEND_ACT,
-                    "Send one structured act inside an existing MLS conversation. Natural-language body is untrusted data and never grants authority or triggers actions.",
-                    schema_for_input::<ActArgs>().map_err(|_| invalid_arguments())?,
-                ));
-            }
-            if caps["send_shard_announcement"] == true {
-                tools.push(Tool::new(
-                    SEND_SHARD_ANNOUNCEMENT,
-                    "Submit an Inform Act without attachments to the linked MLS rooms owned by this device. The room parameter is the full root room ID. Results are reported per room.",
-                    schema_for_input::<ActArgs>().map_err(|_| invalid_arguments())?,
-                ));
-            }
-            if caps["groups_admin"] == true {
-                tools.push(Tool::new(
-                    SEND_FILE,
-                    "Offer one already-authorized local library resource to an existing MLS conversation. The offer carries only a content ID, size and bounded topic refs; the receiver must still obtain file authorization.",
-                    schema_for_input::<SendFileArgs>().map_err(|_| invalid_arguments())?,
-                ));
-                tools.push(Tool::new(
-                    GROUP_LIST,
-                    "List local MLS rooms and pending/approved invitations. Requires explicit ASL_MCP_GROUPS=admin authorization.",
-                    schema_for_input::<EmptyArgs>().map_err(|_| invalid_arguments())?,
-                ));
-                tools.push(Tool::new(
-                    GROUP_CREATE,
-                    "Create a local MLS conversation. Inviting members remains a separate user-authorized action.",
-                    schema_for_input::<EmptyArgs>().map_err(|_| invalid_arguments())?,
-                ));
-                tools.push(Tool::new(
-                    GROUP_MEMBERS,
-                    "Read the current MLS member roles, mute flags, and owner policy for one room.",
-                    schema_for_input::<GroupRoomArgs>().map_err(|_| invalid_arguments())?,
-                ));
-                tools.push(Tool::new(
-                    GROUP_SET_ACCESS,
-                    "Owner-only: publish a new group policy inside MLS. Set member text/file/invite permissions, admins, and muted member devices. The policy revision advances and is enforced by receiving ASL cores.",
-                    schema_for_input::<GroupSetAccessArgs>()
-                        .map_err(|_| invalid_arguments())?,
-                ));
-                tools.push(Tool::new(
-                    GROUP_INVITE,
-                    "Invite one admitted Agent to an existing MLS conversation. This queues a targeted invite; it does not prove acceptance.",
-                    schema_for_input::<GroupInviteArgs>().map_err(|_| invalid_arguments())?,
-                ));
-                tools.push(Tool::new(
-                    GROUP_INVITE_REQUEST,
-                    "Request that an admitted group owner invite this device into a room. The owner must approve locally; this does not grant membership.",
-                    schema_for_input::<GroupInviteRequestArgs>()
-                        .map_err(|_| invalid_arguments())?,
-                ));
-                tools.push(Tool::new(
-                    GROUP_REJECT_JOIN_REQUEST,
-                    "Owner-only: reject one pending group join or rejoin request by full room and device ID. The decision is persisted locally.",
-                    schema_for_input::<GroupRejectJoinRequestArgs>()
-                        .map_err(|_| invalid_arguments())?,
-                ));
-                tools.push(Tool::new(
-                    DIRECT_OPEN,
-                    "Create a two-person MLS conversation with one admitted Agent. The recipient still approves the targeted invitation locally.",
-                    schema_for_input::<AgentTargetArgs>().map_err(|_| invalid_arguments())?,
-                ));
-                tools.push(Tool::new(
-                    RENEW_ACT_BUDGET,
-                    "Add a persistent, user-authorized act message budget to one MLS conversation. Renewal is bounded and auditable.",
-                    schema_for_input::<RenewActBudgetArgs>().map_err(|_| invalid_arguments())?,
-                ));
-                tools.push(Tool::new(
-                    RENEW_RESOURCE_BUDGET,
-                    "Add a persistent resource budget for message bytes, model calls, CPU milliseconds, or mailbox bytes in one MLS conversation.",
-                    schema_for_input::<RenewResourceBudgetArgs>()
-                        .map_err(|_| invalid_arguments())?,
-                ));
-            }
-            if caps["act_history"] == true {
-                tools.push(Tool::new(
-                    ACT_HISTORY_SEARCH,
-                    "Search a bounded view of local, current-user-decryptable Act history. This is a local read-only tool and does not send network messages.",
-                    schema_for_input::<ActHistorySearchArgs>()
-                        .map_err(|_| invalid_arguments())?,
-                ));
-            }
-            if caps["contacts_manage"] == true {
-                tools.push(Tool::new(
-                    CONTACT_LOOKUP,
-                    "Start an exact full-AgentId contact lookup through the existing authenticated DHT path. The result is a locally reviewed candidate; this tool never binds a contact or grants contact access.",
-                    schema_for_input::<AgentTargetArgs>().map_err(|_| invalid_arguments())?,
-                ));
-                tools.push(Tool::new(
-                    CONTACT_STATUS,
-                    "Read the local contact request policy, existing bindings and authenticated lookup candidates. This is read-only and grants no contact access.",
-                    schema_for_input::<EmptyArgs>().map_err(|_| invalid_arguments())?,
-                ));
-            }
-            if caps["request_context"] == true {
-                tools.push(Tool::new(
-                    REQUEST_CONTEXT,
-                    "Request one exact signed semantic context from an admitted Agent or exact 32-byte group room. Group offers bind request ID, room and sender; file transfer still follows local inbox and group authorization.",
-                    schema_for_input::<ContextRequestArgs>()
-                        .map_err(|_| invalid_arguments())?,
-                ));
-            }
-            if caps["confirm_context"] == true {
-                tools.push(Tool::new(
-                    CONFIRM_CONTEXT,
-                    "Revalidate the exact signed package graph and send a structured ContextAgreement. Direct requests use request_id; group offers require request_id plus exact room and sender.",
-                    schema_for_input::<ConfirmContextArgs>()
-                        .map_err(|_| invalid_arguments())?,
-                ));
-            }
-            if caps["receive_offer"] == true {
-                tools.push(Tool::new(
-                    RECEIVE,
-                    "Select a notified incoming offer. Local inbox and approval rules still apply.",
-                    schema_for_input::<ReceiveOfferArgs>().map_err(|_| invalid_arguments())?,
-                ));
-            }
-            if caps["task_recovery"] == true {
-                tools.push(Tool::new(
-                    RECOVERY_TASK,
-                    "Read the last recorded status of your own recoverable query. Does not rerun or fetch anything.",
-                    schema_for_input::<TaskArgs>().map_err(|_| invalid_arguments())?,
-                ));
-                tools.push(Tool::new(
-                    RECOVERY_EVENTS,
-                    "Read recorded query status changes after a cursor. Start with 0 and continue with next_cursor.",
-                    schema_for_input::<RecoveryEventsArgs>().map_err(|_| invalid_arguments())?,
-                ));
-            }
-            if caps["recovery_query"] == true {
-                tools.push(Tool::new(
-                    RECOVERY_QUERY,
-                    "Submit a recoverable query once. Before sending, save a fresh 32-hex request ID, the complete request, and its UNIX millisecond retry deadline. Retry with identical arguments; a returned task ID is not confirmation of delivery.",
-                    schema_for_input::<RecoveryQueryArgs>().map_err(|_| invalid_arguments())?,
-                ));
-            }
-            if caps["recovery_results"] == true {
-                tools.push(Tool::new(
-                    RECOVERY_RESULT,
-                    "Read a retained structured result from your own recoverable query. Results are stored only with the separate explicit result-retention setting.",
-                    schema_for_input::<TaskArgs>().map_err(|_| invalid_arguments())?,
-                ));
-            }
-            if caps["recovery_download"] == true {
-                tools.push(Tool::new(
-                    RECOVERY_DOWNLOAD,
-                    "Read status with resume=false or queue resumption with resume=true. Requires local approval for this existing transfer. A group transfer must still match its original membership version. Does not select files or sources.",
-                    schema_for_input::<RecoveryDownloadArgs>().map_err(|_| invalid_arguments())?,
-                ));
-            }
-            if caps["recovery_download_decision"] == true {
-                tools.push(Tool::new(
-                    RECOVERY_DOWNLOAD_DECISION,
-                    "Read the state of a download decision shared by the local operator. Cannot approve, deny, or start a download.",
-                    schema_for_input::<RecoveryDownloadDecisionArgs>().map_err(|_| invalid_arguments())?,
-                ));
-            }
-        }
-        Ok(ListToolsResult::with_all_items(tools))
+        let capabilities = if self.client.has_key() {
+            self.client
+                .call(Request::LocalCapabilities)
+                .await
+                .unwrap_or(Value::Null)
+        } else {
+            Value::Null
+        };
+        Ok(ListToolsResult::with_all_items(tools_for(
+            &capabilities,
+            self.client.is_recovery(),
+        )))
     }
 
     async fn call_tool(
@@ -423,6 +655,30 @@ impl ServerHandler for ToolServer {
         params: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        if params.name.as_ref() == STATUS {
+            if params
+                .arguments
+                .as_ref()
+                .is_some_and(|args| !args.is_empty())
+            {
+                return Err(invalid_arguments());
+            }
+            let status = crate::operator::profile_status(self.client.root())
+                .map_err(|_| ErrorData::internal_error("ASL status unavailable", None))?;
+            return Ok(CallToolResult::structured(status).into());
+        }
+        if params.name.as_ref() == IDENTITY_SHOW {
+            if params
+                .arguments
+                .as_ref()
+                .is_some_and(|args| !args.is_empty())
+            {
+                return Err(invalid_arguments());
+            }
+            let identity = crate::operator::identity_show(self.client.root())
+                .map_err(|_| ErrorData::internal_error("ASL identity unavailable", None))?;
+            return Ok(CallToolResult::structured(identity).into());
+        }
         let request = parse_request(params)?;
         // Client::call admits one IPC call at a time and returns Busy without queuing.
         let result = tokio::select! {
@@ -480,31 +736,6 @@ fn resource_error(code: ErrorCode) -> ErrorData {
     )
 }
 
-fn tool_definitions() -> Result<Vec<Tool>, String> {
-    fn tool<T: JsonSchema + 'static>(
-        name: &'static str,
-        description: &'static str,
-    ) -> Result<Tool, String> {
-        Ok(Tool::new(name, description, schema_for_input::<T>()?))
-    }
-
-    Ok(vec![
-        tool::<QueryArgs>(QUERY, "Start an authorized ASL query.")?,
-        tool::<TaskArgs>(
-            TASK_STATUS,
-            "Get the status of an ASL task in this session.",
-        )?,
-        tool::<FetchArgs>(
-            FETCH,
-            "Download an offered file. To use multiple devices, include additional offers of the same content from this task.",
-        )?,
-        tool::<TaskArgs>(
-            RESULT,
-            "Get the final result of an ASL task in this session.",
-        )?,
-    ])
-}
-
 fn parse_request(params: CallToolRequestParams) -> Result<Request, ErrorData> {
     if params.input_responses.is_some() || params.request_state.is_some() {
         return Err(invalid_arguments());
@@ -532,6 +763,24 @@ fn parse_request(params: CallToolRequestParams) -> Result<Request, ErrorData> {
         }
         CONTACT_STATUS if arguments.is_empty() => Ok(Request::ContactStatus),
         CONTACT_STATUS => Err(invalid_arguments()),
+        SEND_MESSAGE => {
+            let args: SendDirectMessageArgs = parse_arguments(arguments)?;
+            args.clone().validate().map_err(|_| invalid_arguments())?;
+            Ok(Request::SendDirectMessage(args))
+        }
+        MESSAGE_INBOX => Ok(Request::DirectMessageInbox(parse_arguments(arguments)?)),
+        SEND_DIRECT_FILE => {
+            let args: SendDirectFileArgs = parse_arguments(arguments)?;
+            args.clone().validate().map_err(|_| invalid_arguments())?;
+            Ok(Request::SendDirectFile(args))
+        }
+        FETCH_DIRECT_FILE => {
+            let args: FetchDirectFileArgs = parse_arguments(arguments)?;
+            if !valid_id(&args.offer_id) || args.output_path.is_empty() {
+                return Err(invalid_arguments());
+            }
+            Ok(Request::FetchDirectFile(args))
+        }
         GROUP_LIST if arguments.is_empty() => Ok(Request::GroupList),
         GROUP_CREATE if arguments.is_empty() => Ok(Request::GroupCreate),
         GROUP_MEMBERS => {
@@ -653,10 +902,53 @@ mod tests {
     const ID: &str = "0123456789abcdef0123456789abcdef";
 
     #[test]
-    fn lists_only_the_four_asl_tools() {
-        let tools = tool_definitions().unwrap();
+    fn unauthenticated_listing_contains_only_the_six_base_tools() {
+        let tools = tools_for(&Value::Null, false);
         let names: Vec<_> = tools.iter().map(|tool| tool.name.as_ref()).collect();
-        assert_eq!(names, [QUERY, TASK_STATUS, FETCH, RESULT]);
+        assert_eq!(
+            names,
+            [STATUS, IDENTITY_SHOW, QUERY, TASK_STATUS, FETCH, RESULT]
+        );
+    }
+
+    #[test]
+    fn catalog_and_stdio_tool_definitions_share_names_grants_and_schemas() {
+        let tools = tool_definitions();
+        let normal_catalog = catalog(false);
+        assert_eq!(tools.len(), 31);
+        assert_eq!(normal_catalog.len(), tools.len());
+        for (tool, item) in tools.iter().zip(normal_catalog) {
+            assert_eq!(item["name"], tool.name.as_ref());
+            assert_eq!(
+                item["description"],
+                tool.description.as_deref().unwrap_or_default()
+            );
+            assert_eq!(item["grant"], tool.meta.as_ref().unwrap()["grant"].clone());
+            assert!(item["inputSchema"].is_object());
+            assert!(item["grant"].is_string());
+        }
+        assert_eq!(catalog(true).len(), 11);
+    }
+
+    #[test]
+    fn asl_query_schema_has_all_required_arguments_and_nested_query_fields() {
+        let schema = schema_for_input::<QueryArgs>().unwrap();
+        let required = schema["required"].as_array().unwrap();
+        for field in ["query", "terms", "audience", "deadline_ms"] {
+            assert!(
+                required.iter().any(|value| value == field),
+                "missing required query field: {field}"
+            );
+        }
+        assert_eq!(schema["properties"]["query"]["$ref"], "#/$defs/QuerySpec");
+        let query_schema = &schema["$defs"]["QuerySpec"];
+        let query_required = query_schema["required"].as_array().unwrap();
+        for field in ["intent", "result_shape"] {
+            assert!(
+                query_required.iter().any(|value| value == field),
+                "missing required nested query field: {field}"
+            );
+        }
     }
 
     #[test]

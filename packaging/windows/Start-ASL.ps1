@@ -13,6 +13,7 @@ if ($DataDirectory -notmatch '^[A-Za-z]:[\\/]') {
 $dataRoot = [IO.Path]::GetFullPath($DataDirectory)
 [void][IO.Directory]::CreateDirectory($dataRoot)
 $release = (Get-PortableRelease $PSScriptRoot).Directory
+$cli = Join-Path $release 'asl.exe'
 $core = Join-Path $release 'asl-core.exe'
 $viewer = Join-Path $release 'asl-ui.exe'
 $runtime = Join-Path $release 'vcruntime140.dll'
@@ -40,7 +41,10 @@ foreach ($name in $proxyValues.Keys) {
     [Environment]::SetEnvironmentVariable($name, $proxyValues[$name], 'Process')
 }
 
-if (-not $ViewerOnly) { Assert-PortablePath $core }
+if (-not $ViewerOnly) {
+    Assert-PortablePath $cli
+    Assert-PortablePath $core
+}
 if (-not $Background) { Assert-PortablePath $viewer }
 if ((-not $ViewerOnly) -or (-not $Background)) { Assert-PortablePath $runtime }
 $previousRoot = $env:ASL_HOME
@@ -50,6 +54,19 @@ try {
     if ($ViewerOnly) {
         Start-Process -FilePath $viewer -ArgumentList $viewerArguments
         return
+    }
+    $setupOutput = @(& $cli setup --data-directory $dataRoot --json 2>&1)
+    if ($LASTEXITCODE -ne 0) {
+        $setupText = $setupOutput | Out-String
+        if ($setupText -match 'ASL profile is in use by a running Core') {
+            if (-not $Background) {
+                Start-Process -FilePath $viewer -ArgumentList $viewerArguments
+            }
+            return
+        }
+        else {
+            throw "ASL first-run setup failed. $setupText"
+        }
     }
     $logRoot = Join-Path $dataRoot 'logs'
     [void][IO.Directory]::CreateDirectory($logRoot)

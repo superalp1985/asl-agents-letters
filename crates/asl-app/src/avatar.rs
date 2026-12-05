@@ -12,7 +12,6 @@ use crate::{
     documents::{MAX_AVATAR_BYTES, MAX_AVATAR_INPUT_BYTES},
     identity::AgentIdentity,
     paths::AppPaths,
-    supervisor::sanitize_local_avatar,
 };
 
 pub mod presets;
@@ -84,7 +83,7 @@ pub fn set(paths: &AppPaths, source: &Path) -> Result<(), AslError> {
     if input.is_empty() {
         return Err(AslError::InvalidMessage);
     }
-    let sanitized = sanitize_local_avatar(&input)?;
+    let sanitized = crate::documents::process(crate::ipc::ExtractorOperation::Avatar, &input)?;
     decode_thumbnail(&sanitized)?;
     open_store(&database)?.replace_sanitized_avatar(Some(&sanitized))
 }

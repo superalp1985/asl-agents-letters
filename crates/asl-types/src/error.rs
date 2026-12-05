@@ -16,6 +16,7 @@ pub enum AslError {
     UnsupportedSchemaVersion,
     InvalidDatabase,
     PolicyDenied,
+    ContactNotPaired,
     QuotaExceeded,
     SnapshotRecoveryRequired,
     GrantRevoked,
@@ -23,6 +24,7 @@ pub enum AslError {
     InvalidPolicyState,
     ProfileBusy,
     PolicyVersionConflict,
+    RouteUnavailable,
     SandboxUnavailable,
     SandboxSetupFailed { stage: &'static str, code: i32 },
     Io(io::Error),
@@ -46,6 +48,7 @@ impl fmt::Display for AslError {
             }
             Self::InvalidDatabase => formatter.write_str("database schema is invalid"),
             Self::PolicyDenied => formatter.write_str("access is denied by policy"),
+            Self::ContactNotPaired => formatter.write_str("contact is not paired"),
             Self::QuotaExceeded => formatter.write_str("local storage quota exceeded"),
             Self::SnapshotRecoveryRequired => {
                 formatter.write_str("snapshot commit requires recovery")
@@ -55,6 +58,9 @@ impl fmt::Display for AslError {
             Self::InvalidPolicyState => formatter.write_str("policy state is invalid"),
             Self::ProfileBusy => formatter.write_str("ASL profile is in use by a running Core"),
             Self::PolicyVersionConflict => formatter.write_str("policy version conflict"),
+            Self::RouteUnavailable => {
+                formatter.write_str("no admitted network route to the paired device")
+            }
             Self::SandboxUnavailable => {
                 formatter.write_str("required process sandbox is unavailable")
             }
@@ -81,6 +87,7 @@ impl std::error::Error for AslError {
             | Self::UnsupportedSchemaVersion
             | Self::InvalidDatabase
             | Self::PolicyDenied
+            | Self::ContactNotPaired
             | Self::QuotaExceeded
             | Self::SnapshotRecoveryRequired
             | Self::GrantRevoked
@@ -88,6 +95,7 @@ impl std::error::Error for AslError {
             | Self::InvalidPolicyState
             | Self::ProfileBusy
             | Self::PolicyVersionConflict
+            | Self::RouteUnavailable
             | Self::SandboxUnavailable => None,
             Self::SandboxSetupFailed { .. } => None,
         }
@@ -104,6 +112,7 @@ impl From<io::Error> for AslError {
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
     PolicyDenied,
+    ContactNotPaired,
     GrantRevoked,
     NotFound,
     Offline,

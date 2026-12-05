@@ -164,7 +164,7 @@ impl CoreAdmission {
                 sealed_snapshot: &sealed,
             },
             creator,
-            self.resolver.deployment().chain_id,
+            self.resolver.chain_id(),
             expected_policy,
             now_ms,
             shard_root,
@@ -182,7 +182,7 @@ impl CoreAdmission {
         directories: &HashMap<AgentId, Vec<u8>>,
         now_ms: u64,
     ) -> Result<Option<ReconciledMlsRoom>, AslError> {
-        let chain_id = self.resolver.deployment().chain_id;
+        let chain_id = self.resolver.chain_id();
         self.room_evidence(directories, now_ms)
             .reconcile(store, wire_id, chain_id)
     }
@@ -260,7 +260,7 @@ impl CoreAdmission {
                 sealed_snapshot: &sealed,
             },
             members: &roster.members,
-            chain_id: self.resolver.deployment().chain_id,
+            chain_id: self.resolver.chain_id(),
             expected_policy_revision,
         };
         let current_time = || {

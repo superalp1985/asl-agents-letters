@@ -29,8 +29,6 @@ if [[ "$ASL_HOME" != /* ]]; then
 fi
 mkdir -p "$ASL_HOME"
 
-if [[ ! -f "$ASL_HOME/state/asl.sqlite3" ]]; then
-  "$prefix/bin/asl-core" --initialize-profile --json >/dev/null
-fi
+"$prefix/bin/asl" setup --data-directory "$ASL_HOME" --json >/dev/null
 
 exec "$prefix/bin/asl-core"

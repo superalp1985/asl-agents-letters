@@ -41,9 +41,14 @@ fi
 commit="$(git -C "$repo" rev-parse HEAD)"
 build_time="$(date -u -d "@$release_epoch" +%Y-%m-%dT%H:%M:%SZ)"
 
-if [[ "${ASL_RELEASE_ALLOW_DIRTY:-0}" != "1" && -n "$(git -C "$repo" status --porcelain --untracked-files=normal)" ]]; then
-  printf 'Refusing an official package from a dirty worktree. Set ASL_RELEASE_ALLOW_DIRTY=1 only for local builds.\n' >&2
-  exit 1
+dirty_tree="$(git -C "$repo" status --porcelain --untracked-files=normal)"
+source_dirty=false
+if [[ -n "$dirty_tree" ]]; then
+  if [[ "${ASL_RELEASE_ALLOW_DIRTY:-0}" != "1" ]]; then
+    printf 'Refusing an official package from a dirty worktree. Set ASL_RELEASE_ALLOW_DIRTY=1 only for local builds.\n' >&2
+    exit 1
+  fi
+  source_dirty=true
 fi
 
 stage="$(mktemp -d)"
@@ -94,12 +99,12 @@ if [[ "${ASL_CARGO_OFFLINE:-0}" == "1" ]]; then
 fi
 python3 "${notice_args[@]}"
 
-python3 - "$package_root/BUILD-INFO.json" "$version" "$commit" "$target" "$arch" "$release_epoch" "$build_time" <<'PY'
+python3 - "$package_root/BUILD-INFO.json" "$version" "$commit" "$target" "$arch" "$release_epoch" "$build_time" "$source_dirty" <<'PY'
 import json
 import pathlib
 import sys
 
-destination, version, commit, target, arch, release_epoch, source_date = sys.argv[1:]
+destination, version, commit, target, arch, release_epoch, source_date, source_dirty = sys.argv[1:]
 payload = {
     "format_version": 1,
     "product": "asl-infra",
@@ -109,6 +114,7 @@ payload = {
     "architecture": arch,
     "source_date_epoch": int(release_epoch),
     "source_date": source_date,
+    "source_dirty": source_dirty == "true",
 }
 pathlib.Path(destination).write_text(
     json.dumps(payload, indent=2, sort_keys=True) + "\n",

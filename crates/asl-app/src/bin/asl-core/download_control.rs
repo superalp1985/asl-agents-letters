@@ -160,6 +160,11 @@ impl Command {
 
 pub(super) fn run(args: &[OsString]) -> Result<(), AslError> {
     let root = PathBuf::from(env::var_os("ASL_HOME").ok_or(AslError::InvalidStorageRoot)?);
+    let root = if root.is_dir() {
+        asl_app::paths::canonicalize_existing_root(&root)?
+    } else {
+        root
+    };
     let data = match args {
         [command, directory, bytes] if command == "authorize-inbox" => {
             let limit = bytes
@@ -171,15 +176,18 @@ pub(super) fn run(args: &[OsString]) -> Result<(), AslError> {
             if !directory.is_absolute() {
                 return Err(AslError::InvalidStorageRoot);
             }
-            AppPaths::open(&root)?;
-            let mut broker = SnapshotBroker::open(&root)?;
+            let directory = asl_app::paths::canonicalize_existing_root(&directory)?;
+            let paths = AppPaths::open(&root)?;
+            asl_app::profile_setup::ensure_minimal_local_profile(&paths)?;
+            let _ = open_store(&paths.state().join("asl.sqlite3"))?;
+            let mut broker = SnapshotBroker::open(paths.dos_root())?;
             let id = broker.authorize_inbox_directory(&directory, limit)?;
             json!({"inbox_grant_id": hex::encode(id.0)})
         }
         [command, id] if command == "revoke-inbox" => {
             let id = parse_id(id.to_str().ok_or(AslError::InvalidMessage)?)?;
-            AppPaths::open(&root)?;
-            SnapshotBroker::open(&root)?.revoke_inbox_directory(id)?;
+            let paths = AppPaths::open(&root)?;
+            SnapshotBroker::open(paths.dos_root())?.revoke_inbox_directory(id)?;
             json!({"inbox_grant_id": hex::encode(id.0), "state": "revoked"})
         }
         _ => apply_local_command(Command::parse(args)?, &root)?,

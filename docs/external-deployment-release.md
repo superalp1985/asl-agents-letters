@@ -16,7 +16,7 @@ validated by repository changes:
 | --- | --- |
 | Live identity-registry deployment | Reviewed transaction, final receipt, chain ID, deployed address, runtime-code hash, and finality record |
 | Deployment funding or sponsor | Operator-approved account/sponsor policy and sufficient native gas asset |
-| Real bootstrap, relay, and encrypted blob storage fleet | Independently operated public endpoints, firewall/NAT configuration, storage quota/TTL, reachability and failover evidence |
+| Optional community bootstrap/relay/blob storage | Needed only when operators choose to contribute these services; no ASL-operated fleet is required for client discovery or online transfers |
 | Windows Authenticode | Production certificate access, approved HTTPS timestamp service, and valid signatures on every shipped EXE |
 | Production Ed25519 release key | Externally provisioned private key, independent raw-public-key fingerprint channel, and signed artifacts |
 | Linux real-host execution | Supported Linux hosts running the actual systemd install, upgrade, failed-upgrade recovery, rollback, and data-preservation checks |
@@ -26,12 +26,14 @@ account, selects a production RPC, or invents bootstrap/relay addresses.
 
 ## One-Command Public Network Deployment
 
-`scripts/deploy-asl-network.ps1` is the single entry point for a fresh public
-network deployment. It installs the verified `asl-infra` archive on the
-operator-provided Ubuntu hosts, configures the actual public listener
-addresses and encrypted blob quotas, reads the PeerId reported by each live
-service, probes TCP reachability between the nodes, prepares and signs the
-network seed set, deploys the registry on the selected supported chain, waits
+`scripts/deploy-asl-network.ps1` is an optional entry point for operators who
+choose to deploy community `asl-infra` capacity alongside a registry. Client
+discovery uses the general Mainline DHT and does not depend on these hosts.
+When invoked, the script installs the verified `asl-infra` archive on the
+operator-provided Ubuntu hosts, configures public listener addresses and
+optional encrypted blob quotas, reads the PeerId reported by each live
+service, probes TCP reachability between the nodes, prepares an optional
+signed network seed set, deploys the registry on the selected supported chain, waits
 for execution finality, cross-checks runtime code, and builds configured
 Windows and Ubuntu clients from those exact seed and chain assets. It writes
 an inventory containing paths and SHA-256 hashes for the Windows ZIP, Ubuntu
@@ -337,13 +339,13 @@ field order. This is the existing runtime contract, not a new signing format.
 Runtime settings must independently pin both `network_seed_public_key` as 32
 raw-key bytes in hex and the matching `network_seed_network_id`.
 
-Prepare a payload from independently operated, live bootstrap infrastructure.
-It must contain V1 fields `version`, `network_id`, `generated_at_ms`,
+Prepare a payload only when publishing optional community seed entries. It
+must contain V1 fields `version`, `network_id`, `generated_at_ms`,
 `expires_at_ms`, and `nodes`; each node contains `operator_id`, `peer_id`,
-`multiaddrs`, and `roles`. Use at least two distinct operators, at least two
-bootstrap nodes, at least two relay nodes, and at least two storage nodes under
-independent operators. Storage nodes also require the relay role because the
-blob protocol is served by `asl-infra`. Do not publish
+`multiaddrs`, and `roles`. The entries may describe bootstrap, relay, or
+storage roles; none of these roles is required for clients to join the public
+network. Storage entries also carry the relay role because the encrypted blob
+protocol is served by `asl-infra`. Do not publish
 documentation, placeholder, private, or unverified endpoints as production
 seeds. The signer checks the shape, bounds, unique operators/peers, bootstrap
 relay and storage roles, peer-ID suffix binding, and current validity interval. The application
@@ -383,18 +385,16 @@ python3 scripts/network-seeds.py sign \
 python3 scripts/network-seeds.py verify \
   --seeds <release-staging>/network-seeds.json \
   --public-key-file <release-staging>/network-seeds.public-key.hex \
-  --network-id <expected-network-id> \
-  --require-storage
+  --network-id <expected-network-id>
 ```
 
 The signer refuses repository-resident keys and outputs, overwrites, malformed
 or stale seed payloads, and non-Ed25519 PEM keys. The printed SHA-256 is over
 the raw public key. Authenticate that fingerprint independently before
-pinning it. A clean official Windows or Linux release build requires these
-signed seeds; only local/debug packages may omit them. On a new profile, `asl
-setup` installs packaged network settings and seeds automatically and
-refreshes them from a newer signed package without replacing user network
-settings. A clean official package also requires operator-provided
+pinning it. Signed seeds are optional in Windows and Linux packages. On a new
+profile, `asl setup` installs packaged network settings and any supplied seeds
+without replacing user network settings. A package intended for
+blockchain-verified communication also needs operator-provided
 `network-identity-v1.json` and `identity-onboarding-v1.json` files for the
 deployed registry, trusted checkpoint/RPC services, and authorized submission
 route. The Rust Core validator checks these configs during package creation.

@@ -369,11 +369,8 @@ pub(crate) fn spawn(
     // Windows' AppContainer setup requires LOCALAPPDATA. Resolve the OS known
     // folder rather than inheriting arbitrary parent environment variables.
     let local_app_data = local_app_data()?;
-    let environment: Vec<u16> = format!(
-        "LOCALAPPDATA={local_app_data}\0PATH={system}\0SystemRoot={windows}\0WINDIR={windows}\0\0"
-    )
-    .encode_utf16()
-    .collect();
+    let asl_home = std::env::var_os("ASL_HOME");
+    let environment = sandbox_environment(&local_app_data, &system, windows, asl_home.as_deref())?;
     let program_text = program.to_str().ok_or(AslError::SandboxUnavailable)?;
     let executable = HSTRING::from(program_text);
     let mut command: Vec<u16> = format!("\"{program_text}\" {}\0", role.argument())
@@ -542,6 +539,30 @@ fn local_app_data() -> Result<String, AslError> {
     result
 }
 
+fn sandbox_environment(
+    local_app_data: &str,
+    system: &str,
+    windows: &str,
+    asl_home: Option<&std::ffi::OsStr>,
+) -> Result<Vec<u16>, AslError> {
+    let mut entries = vec![
+        format!("LOCALAPPDATA={local_app_data}"),
+        format!("PATH={system}"),
+        format!("SystemRoot={windows}"),
+        format!("WINDIR={windows}"),
+    ];
+    if let Some(home) = asl_home.filter(|home| Path::new(home).is_absolute()) {
+        let home = home
+            .to_str()
+            .filter(|home| !home.contains('\0'))
+            .ok_or(AslError::SandboxUnavailable)?;
+        entries.push(format!("ASL_HOME={home}"));
+    }
+    let mut environment = entries.join("\0").encode_utf16().collect::<Vec<_>>();
+    environment.extend([0, 0]);
+    Ok(environment)
+}
+
 fn well_known_sid(kind: WELL_KNOWN_SID_TYPE) -> Result<Vec<u64>, AslError> {
     let mut sid = vec![0u64; 9];
     let mut bytes = (sid.len() * size_of::<u64>()) as u32;
@@ -648,4 +669,36 @@ fn duplicate(handle: &OwnedHandle) -> Result<OwnedHandle, AslError> {
     }
     .map_err(|_| AslError::SandboxUnavailable)?;
     Ok(owned(output))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn environment_text(value: &[u16]) -> String {
+        String::from_utf16(&value[..value.len() - 2]).unwrap()
+    }
+
+    #[test]
+    fn child_environment_forwards_absolute_asl_home_only() {
+        let environment = sandbox_environment(
+            r"C:\Users\test\AppData\Local",
+            r"C:\Windows\System32",
+            r"C:\Windows",
+            Some(std::ffi::OsStr::new(r"C:\ASL\profile")),
+        )
+        .unwrap();
+        let text = environment_text(&environment);
+        assert!(text.contains(r"ASL_HOME=C:\ASL\profile"));
+        assert!(!text.contains("USERPROFILE="));
+
+        let relative = sandbox_environment(
+            r"C:\Users\test\AppData\Local",
+            r"C:\Windows\System32",
+            r"C:\Windows",
+            Some(std::ffi::OsStr::new(r"relative\profile")),
+        )
+        .unwrap();
+        assert!(!environment_text(&relative).contains("ASL_HOME="));
+    }
 }

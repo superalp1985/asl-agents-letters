@@ -14,7 +14,7 @@ use libp2p::{
     kad::{self, RecordKey},
 };
 
-use crate::dht::identity_record_key;
+use crate::dht::{DhtAudience, agent_lookup_key, identity_record_key};
 
 use super::{LocalTransport, MAX_DHT_PROVIDER_CANDIDATES, TransportEvent};
 
@@ -123,6 +123,9 @@ impl LocalTransport {
         }
         if pending.kind != kind {
             return Err(io::ErrorKind::InvalidInput.into());
+        }
+        if kind == RecordKind::DeviceDirectory {
+            self.start_providing(agent_lookup_key(pending.agent), DhtAudience::Public)?;
         }
         let peers = peers
             .into_iter()
@@ -284,6 +287,11 @@ mod tests {
     async fn profile_exchange(serve: bool, avatar: Option<Hash32>) {
         let mut source = LocalTransport::new(Keypair::generate_ed25519()).unwrap();
         let mut receiver = LocalTransport::new(Keypair::generate_ed25519()).unwrap();
+        receiver
+            .swarm
+            .behaviour_mut()
+            .dht
+            .set_mode(Some(kad::Mode::Server));
         receiver
             .listen(TransportKind::Tcp, "127.0.0.1:0".parse().unwrap())
             .unwrap();

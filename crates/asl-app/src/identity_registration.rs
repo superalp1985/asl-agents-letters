@@ -191,9 +191,6 @@ pub fn prepare_device_directory(
     registry_sequence: u64,
     now_ms: u64,
 ) -> Result<(Vec<u8>, [u8; 32]), AslError> {
-    if registry_sequence == 0 {
-        return Err(AslError::InvalidMessage);
-    }
     let certificate = identity.issue_device_certificate(
         device.peer_id(),
         1,

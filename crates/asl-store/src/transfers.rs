@@ -127,6 +127,7 @@ pub struct DownloadSchedule {
     pub sources: Vec<PeerId>,
     pub expires_at_ms: i64,
     pub group: Option<GroupTransferBinding>,
+    pub offline_blob_reference: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Default, Eq, PartialEq)]
@@ -199,6 +200,165 @@ impl DownloadBroker {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(database_error)?;
         record_cooldown(&tx, &hex::encode(content_id.0), now_ms, "invalid_manifest")?;
+        tx.commit().map_err(database_error)
+    }
+
+    pub fn set_offline_blob_reference(
+        &mut self,
+        transfer_id: &TransferId,
+        protected_reference: &[u8],
+    ) -> Result<(), AslError> {
+        if protected_reference.is_empty() || protected_reference.len() > 16 * 1024 {
+            return Err(AslError::InvalidMessage);
+        }
+        let transfer = id_text(transfer_id.0.0);
+        let changed = self
+            .store
+            .connection
+            .execute(
+                "UPDATE transfer_consents SET offline_blob_reference=?2
+                 WHERE transfer_id=?1 AND direction='download'
+                   AND state IN ('pending','approved','consumed')",
+                params![transfer, protected_reference],
+            )
+            .map_err(database_error)?;
+        if changed != 1 {
+            return Err(AslError::NotFound);
+        }
+        Ok(())
+    }
+
+    pub fn offline_blob_reference(
+        &self,
+        transfer_id: &TransferId,
+    ) -> Result<Option<Vec<u8>>, AslError> {
+        let transfer = id_text(transfer_id.0.0);
+        self.store
+            .connection
+            .query_row(
+                "SELECT offline_blob_reference FROM transfer_consents WHERE transfer_id=?1",
+                [transfer],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(database_error)?
+            .ok_or(AslError::NotFound)
+    }
+
+    pub fn write_offline_chunk(
+        &mut self,
+        transfer_id: TransferId,
+        index: u32,
+        source_peer: &PeerId,
+        bytes: &[u8],
+    ) -> Result<(), AslError> {
+        let row = self.load_row(&transfer_id)?;
+        let manifest = self.read_manifest(&row)?;
+        let chunk = chunk(&manifest, index)?;
+        if bytes.len() != chunk.len || *blake3::hash(bytes).as_bytes() != chunk.hash {
+            return Err(AslError::InvalidMessage);
+        }
+        let mut file = self.open_part(&row)?;
+        let tx = self
+            .store
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(database_error)?;
+        ensure_active_transfer(&tx, &row)?;
+        if row.expires_at_ms <= current_time_ms() {
+            return Err(AslError::ExpiredMessage);
+        }
+        let peer = peer_text(source_peer);
+        let source_is_registered: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM transfer_sources
+                 WHERE transfer_id=?1 AND peer_id=?2 AND state IN ('candidate','active'))",
+                params![row.transfer, peer],
+                |value| value.get(0),
+            )
+            .map_err(database_error)?;
+        if !source_is_registered {
+            return Err(AslError::NotFound);
+        }
+        if let Some(group) = row.group_binding()? {
+            ensure_group_member(
+                &tx,
+                &hex::encode(group.group_id.0.as_bytes()),
+                sql_number(group.membership_epoch)?,
+                &peer,
+                current_time_ms(),
+            )?;
+        }
+        let state: Option<String> = tx
+            .query_row(
+                "SELECT c.state FROM transfer_chunks c
+                 JOIN transfer_sources s ON s.transfer_id=c.transfer_id
+                 WHERE c.transfer_id=?1 AND c.chunk_index=?2
+                   AND s.peer_id=?3 AND s.state IN ('candidate','active')",
+                params![row.transfer, i64::from(index), peer],
+                |value| value.get(0),
+            )
+            .optional()
+            .map_err(database_error)?;
+        match state.as_deref() {
+            Some("durable") => return Ok(()),
+            Some("missing") => {}
+            _ => return Err(AslError::NotFound),
+        }
+
+        file.seek(SeekFrom::Start(chunk.offset))?;
+        file.write_all(bytes)?;
+        tx.commit().map_err(database_error)?;
+        file.sync_all()?;
+
+        let tx = self
+            .store
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(database_error)?;
+        ensure_active_transfer(&tx, &row)?;
+        let now = current_time_ms();
+        if row.expires_at_ms <= now {
+            return Err(AslError::ExpiredMessage);
+        }
+        let changed = tx
+            .execute(
+                "UPDATE transfer_chunks SET state='durable',verified_at_ms=?3
+                 WHERE transfer_id=?1 AND chunk_index=?2 AND state='missing'",
+                params![row.transfer, i64::from(index), now],
+            )
+            .map_err(database_error)?;
+        if changed != 1 {
+            return Err(AslError::NotFound);
+        }
+        tx.execute(
+            "UPDATE transfers SET durable_bytes=durable_bytes+?2,state='running',
+             updated_at_ms=?3,expires_at_ms=?4 WHERE transfer_id=?1",
+            params![
+                row.transfer,
+                i64::try_from(chunk.len).map_err(|_| AslError::InvalidMessage)?,
+                now,
+                now + DOWNLOAD_IDLE_MS
+            ],
+        )
+        .map_err(database_error)?;
+        tx.execute(
+            "UPDATE reservations SET progress_at_ms=?2,expires_at_ms=?3
+             WHERE reservation_id=?1 AND state='held'",
+            params![row.reservation, now, now + DOWNLOAD_IDLE_MS],
+        )
+        .map_err(database_error)?;
+        tx.execute(
+            "UPDATE tasks SET state='transferring',expires_at_ms=?2 WHERE task_id=?1",
+            params![row.task, now + DOWNLOAD_IDLE_MS],
+        )
+        .map_err(database_error)?;
+        tx.execute(
+            "UPDATE transfer_sources SET state='active'
+             WHERE transfer_id=?1 AND peer_id=?2",
+            params![row.transfer, peer],
+        )
+        .map_err(database_error)?;
         tx.commit().map_err(database_error)
     }
 
@@ -809,6 +969,7 @@ impl DownloadBroker {
             sources,
             expires_at_ms: row.expires_at_ms,
             group: row.group_binding()?,
+            offline_blob_reference: row.offline_blob_reference,
         })
     }
 
@@ -1165,9 +1326,11 @@ impl DownloadBroker {
                 "SELECT t.transfer_id,t.task_id,t.content_id,t.write_grant_id,t.reservation_id,
                  t.part_relative,t.state,t.durable_bytes,t.expires_at_ms,
                  r.state,w.root_path,w.status,w.root_volume,w.root_file_id,
-                 t.part_file_id,t.manifest_bytes,w.kind,t.group_id,t.group_epoch
+                 t.part_file_id,t.manifest_bytes,w.kind,t.group_id,t.group_epoch,
+                 c.offline_blob_reference
                  FROM transfers t JOIN reservations r USING(reservation_id)
                  JOIN write_grants w ON w.write_grant_id=t.write_grant_id
+                 LEFT JOIN transfer_consents c ON c.transfer_id=t.transfer_id AND c.direction='download'
                  WHERE t.transfer_id=?1",
                 [&transfer],
                 read_row,
@@ -1219,6 +1382,7 @@ struct TransferRow {
     grant_status: String,
     group_id: Option<String>,
     group_epoch: Option<i64>,
+    offline_blob_reference: Option<Vec<u8>>,
 }
 
 impl TransferRow {
@@ -1566,9 +1730,11 @@ fn load_row_tx(tx: &Transaction<'_>, transfer: &str) -> Result<TransferRow, AslE
         "SELECT t.transfer_id,t.task_id,t.content_id,t.write_grant_id,t.reservation_id,
          t.part_relative,t.state,t.durable_bytes,t.expires_at_ms,
          r.state,w.root_path,w.status,w.root_volume,w.root_file_id,
-         t.part_file_id,t.manifest_bytes,w.kind,t.group_id,t.group_epoch
+         t.part_file_id,t.manifest_bytes,w.kind,t.group_id,t.group_epoch,
+         c.offline_blob_reference
          FROM transfers t JOIN reservations r USING(reservation_id)
          JOIN write_grants w ON w.write_grant_id=t.write_grant_id
+         LEFT JOIN transfer_consents c ON c.transfer_id=t.transfer_id AND c.direction='download'
          WHERE t.transfer_id=?1",
         [transfer],
         read_row,
@@ -1598,6 +1764,7 @@ fn read_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TransferRow> {
         grant_kind: row.get(16)?,
         group_id: row.get(17)?,
         group_epoch: row.get(18)?,
+        offline_blob_reference: row.get(19)?,
     })
 }
 

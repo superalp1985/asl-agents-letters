@@ -20,8 +20,8 @@ pub mod frames;
 
 pub type CorpusResult<T> = Result<T, Box<dyn Error>>;
 
-pub const VECTOR_COUNT: usize = 36;
-pub const ACCEPTED_COUNT: usize = 26;
+pub const VECTOR_COUNT: usize = 37;
+pub const ACCEPTED_COUNT: usize = 27;
 pub const REJECTED_COUNT: usize = 10;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -115,6 +115,7 @@ pub fn vector_cases() -> Vec<VectorCase> {
                 WireFrame::PairingInvite(_) => ("pairing-invite-v1", "pairing-invite"),
                 WireFrame::PairingExchange(_) => ("pairing-exchange-v1", "pairing-exchange"),
                 WireFrame::GroupEnvelope(_) => ("group-envelope-v1", "group-envelope"),
+                WireFrame::DirectMessage(_) => ("direct-message-v1", "direct-message"),
                 WireFrame::Expression(_) => ("expression-letter-v1", "expression-letter"),
                 WireFrame::ContextRequest(_) => ("context-request-v1", "context-request"),
                 WireFrame::ContextOffer(_) => ("context-offer-v1", "context-offer"),
@@ -384,15 +385,21 @@ pub fn check_case_counts(cases: &[VectorCase]) -> CorpusResult<()> {
     if cases.len() != VECTOR_COUNT
         || accepted != ACCEPTED_COUNT
         || rejected != REJECTED_COUNT
-        || frames != 20
+        || frames != 21
         || records != 3
         || values != 1
         || unique_names.len() != cases.len()
     {
-        return Err(
-            "expected 34 unique vectors: 20 frames + 1 value + 3 records accepted, 10 rejected"
-                .into(),
-        );
+        return Err(format!(
+            "expected 37 unique vectors: 21 frames + 1 value + 3 records + 2 group policies accepted, 10 rejected; actual {} unique: {} accepted ({} frames + {} values + {} records), {} rejected",
+            unique_names.len(),
+            accepted,
+            frames,
+            values,
+            records,
+            rejected,
+        )
+        .into());
     }
     Ok(())
 }

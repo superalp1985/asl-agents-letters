@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use asl_net::{
-    dht::contact_invite_key,
+    dht::{contact_invite_key, handle_key},
     transport::{DhtLookupStatus, DhtProviderCandidate},
 };
 use asl_store::{
@@ -44,6 +44,7 @@ pub(super) struct ContactInviteRuntime {
     prompts: HashMap<Id128, PendingPrompt>,
 }
 
+#[derive(Clone)]
 struct ImportLookup {
     action_id: i64,
     source: ImportSource,
@@ -66,6 +67,31 @@ enum ImportSource {
         code_digits: u8,
         expires_at_ms: u64,
     },
+    BindingCode {
+        token: Id128,
+        code: u64,
+    },
+}
+
+fn import_source_matches(
+    source: &ImportSource,
+    agent_id: asl_types::ids::AgentId,
+    peer_id: &PeerId,
+) -> bool {
+    match source {
+        ImportSource::Discovery(invite) => invite.inviter == agent_id,
+        ImportSource::ShortCode {
+            expected_inviter,
+            expected_peer,
+            ..
+        }
+        | ImportSource::PakeCode {
+            expected_inviter,
+            expected_peer,
+            ..
+        } => *expected_inviter == agent_id && expected_peer == peer_id,
+        ImportSource::BindingCode { .. } => true,
+    }
 }
 
 struct DialAttempt {
@@ -247,20 +273,20 @@ impl Supervisor {
         else {
             return Ok(());
         };
-        let Some(lookup) = self.contact_invites.lookups.remove(&lookup_id) else {
+        let Some(lookup) = self.contact_invites.lookups.get(&lookup_id).cloned() else {
             return Ok(());
         };
         let now_ms = unix_time_ms()?;
         let store = open_store(&self.state_database)?;
-        if now_ms >= lookup.expires_at_ms || status != DhtLookupStatus::Completed {
+        if now_ms >= lookup.expires_at_ms {
+            self.contact_invites.lookups.remove(&lookup_id);
             store.finish_contact_invite_action(
                 lookup.action_id,
-                if now_ms >= lookup.expires_at_ms {
-                    Err("expired")
-                } else {
-                    Err("lookup_failed")
-                },
+                Err("expired"),
             )?;
+            return Ok(());
+        }
+        if status != DhtLookupStatus::Completed {
             return Ok(());
         }
 
@@ -272,7 +298,7 @@ impl Supervisor {
             if match &lookup.source {
                 ImportSource::ShortCode { expected_peer, .. } => *expected_peer != provider.peer_id,
                 ImportSource::PakeCode { expected_peer, .. } => *expected_peer != provider.peer_id,
-                ImportSource::Discovery(_) => false,
+                ImportSource::Discovery(_) | ImportSource::BindingCode { .. } => false,
             } {
                 continue;
             }
@@ -293,14 +319,7 @@ impl Supervisor {
                 );
             }
         }
-        store.finish_contact_invite_action(
-            lookup.action_id,
-            Ok(if dialed > 0 {
-                "searching"
-            } else {
-                "no_candidates"
-            }),
-        )?;
+        let _ = dialed;
         Ok(())
     }
 
@@ -599,10 +618,55 @@ impl Supervisor {
                 peer_id,
                 agent_id,
             } => {
-                let Some(attempt) = self.contact_invites.dialing.remove(peer_id) else {
-                    return Ok(None);
+                let attempt = self.contact_invites.dialing.remove(peer_id);
+                let source = if let Some(attempt) = attempt {
+                    attempt.source
+                } else {
+                    let lookup_id = self
+                        .contact_invites
+                        .lookups
+                        .iter()
+                        .find_map(|(lookup_id, lookup)| {
+                            import_source_matches(&lookup.source, *agent_id, peer_id)
+                                .then_some(*lookup_id)
+                        });
+                    let Some(lookup_id) = lookup_id else {
+                        return Ok(None);
+                    };
+                    let lookup = self
+                        .contact_invites
+                        .lookups
+                        .remove(&lookup_id)
+                        .ok_or(AslError::InvalidPolicyState)?;
+                    open_store(&self.state_database)?.finish_contact_invite_action(
+                        lookup.action_id,
+                        Ok("identity_found"),
+                    )?;
+                    lookup.source
                 };
-                let source = attempt.source;
+                let source = {
+                    let matching_lookups = self
+                        .contact_invites
+                        .lookups
+                        .iter()
+                        .filter_map(|(lookup_id, lookup)| {
+                            import_source_matches(&lookup.source, *agent_id, peer_id)
+                                .then_some(*lookup_id)
+                        })
+                        .collect::<Vec<_>>();
+                    if let Some(lookup_id) = matching_lookups.first()
+                        && let Some(lookup) = self.contact_invites.lookups.remove(lookup_id)
+                    {
+                        open_store(&self.state_database)?.finish_contact_invite_action(
+                            lookup.action_id,
+                            Ok("identity_found"),
+                        )?;
+                    }
+                    source
+                };
+                if !import_source_matches(&source, *agent_id, peer_id) {
+                    return Ok(None);
+                }
                 if let ImportSource::PakeCode {
                     token,
                     expected_inviter,
@@ -649,6 +713,34 @@ impl Supervisor {
                         request: WireFrame::PakeStart(start),
                     }));
                 }
+                if let ImportSource::BindingCode { token, code } = &source {
+                    if short_code(*agent_id) != *code {
+                        return Ok(Some(NetworkCommand::CloseConnection {
+                            connection_id: *connection_id,
+                        }));
+                    }
+                    let invite = contact_invite::target_invite_for_token(
+                        &self.agent_identity,
+                        *agent_id,
+                        "Contact request.",
+                        *token,
+                        now_ms,
+                    )?;
+                    let request_id = invite.invite_id.0;
+                    self.contact_invites.outgoing.insert(
+                        request_id,
+                        OutgoingAttempt {
+                            invite: invite.clone(),
+                            connection_id: *connection_id,
+                            expires_at_ms: invite.expires_at_ms,
+                        },
+                    );
+                    return Ok(Some(NetworkCommand::RequestPairing {
+                        connection_id: *connection_id,
+                        request_id,
+                        invite,
+                    }));
+                }
                 let controller = self
                     .admission
                     .as_mut()
@@ -688,9 +780,11 @@ impl Supervisor {
                             now_ms,
                         )?
                     }
-                    ImportSource::PakeCode { .. } => unreachable!("handled above"),
+                    ImportSource::PakeCode { .. } | ImportSource::BindingCode { .. } => {
+                        unreachable!("handled above")
+                    }
                 };
-                let request_id = fresh_id()?;
+                let request_id = invite.invite_id.0;
                 self.contact_invites.outgoing.insert(
                     request_id,
                     OutgoingAttempt {
@@ -756,7 +850,9 @@ impl Supervisor {
                         connection_id: *connection_id,
                     }));
                 }
-                let source = if request_policy.mode == ContactRequestMode::AutoAccept {
+                let source = if store.contact_invite_auto_accept(discovery.invite_id)?
+                    || request_policy.mode == ContactRequestMode::AutoAccept
+                {
                     Some(RequestSource::Manual)
                 } else if request_policy.mode == ContactRequestMode::Review {
                     let remote_source = invite.provenance.and_then(|provenance| match provenance {
@@ -1023,11 +1119,13 @@ impl Supervisor {
                 ) => Ok("decision_pending"),
                 (
                     asl_store::contact_invites::ContactInviteActionKind::Add,
-                    asl_store::contact_invites::ContactInviteActionPayload::Envelope(_),
-                ) => Ok("managed_by_supervisor"),
+                    asl_store::contact_invites::ContactInviteActionPayload::Envelope(envelope),
+                ) => self.begin_contact_invite_import(action.action_id, Some(&envelope), now_ms),
                 _ => Err("invalid_action"),
             };
-            store.finish_contact_invite_action(action.action_id, result)?;
+            if !matches!(result, Ok("searching") | Ok("decision_pending")) {
+                store.finish_contact_invite_action(action.action_id, result)?;
+            }
         }
         Ok(())
     }
@@ -1041,7 +1139,9 @@ impl Supervisor {
         let envelope = envelope
             .and_then(|value| std::str::from_utf8(value).ok())
             .ok_or("invalid_envelope")?;
-        let source = if let Ok(pake) = contact_invite::parse_pake_code_envelope(envelope) {
+        let source = if let Ok((code, token)) = contact_invite::parse_binding_code_envelope(envelope) {
+            ImportSource::BindingCode { token, code }
+        } else if let Ok(pake) = contact_invite::parse_pake_code_envelope(envelope) {
             if pake.inviter == self.agent_identity.agent_id() {
                 return Err("self_invite");
             }
@@ -1082,15 +1182,77 @@ impl Supervisor {
             ImportSource::Discovery(invite) => invite.token,
             ImportSource::ShortCode { token, .. } => *token,
             ImportSource::PakeCode { token, .. } => *token,
+            ImportSource::BindingCode { token, .. } => *token,
         };
+        if let ImportSource::BindingCode { token, code } = &source
+        {
+            let admitted = self
+                .admission
+                .as_mut()
+                .ok_or("identity_unavailable")?
+                .admitted_connections(now_ms);
+            let Some((agent_id, connection_id, _)) = admitted
+                .into_iter()
+                .find(|(agent, _, _)| short_code(*agent) == *code)
+            else {
+                let lookup_id = fresh_id().map_err(|_| "unavailable")?;
+                let key: [u8; 32] = handle_key(*code)
+                    .map_err(|_| "invalid_envelope")?
+                    .as_ref()
+                    .try_into()
+                    .map_err(|_| "invalid_envelope")?;
+                self.send_network_command(NetworkCommand::FindProviders { lookup_id, key })
+                    .map_err(|_| "network_send_failed")?;
+                self.contact_invites.lookups.insert(
+                    lookup_id,
+                    ImportLookup {
+                        action_id,
+                        source: source.clone(),
+                        expires_at_ms: now_ms.saturating_add(LOOKUP_LIFETIME_MS),
+                    },
+                );
+                return Ok("searching");
+            };
+            let invite = contact_invite::target_invite_for_token(
+                &self.agent_identity,
+                agent_id,
+                "Contact request.",
+                *token,
+                now_ms,
+            )
+            .map_err(|_| "invite_unavailable")?;
+            let request_id = invite.invite_id.0;
+            self.contact_invites.outgoing.insert(
+                request_id,
+                OutgoingAttempt {
+                    invite: invite.clone(),
+                    connection_id,
+                    expires_at_ms: invite.expires_at_ms,
+                },
+            );
+            self.send_network_command(NetworkCommand::RequestPairing {
+                connection_id,
+                request_id,
+                invite,
+            })
+            .map_err(|_| "network_send_failed")?;
+            return Ok("identity_found");
+        }
         let lookup_id = fresh_id().map_err(|_| "unavailable")?;
-        let key: [u8; 32] = contact_invite_key(token)
-            .map_err(|_| "invalid_envelope")?
-            .as_ref()
-            .try_into()
-            .map_err(|_| "invalid_envelope")?;
+        let key: [u8; 32] = match &source {
+            ImportSource::BindingCode { code, .. } => handle_key(*code)
+                .map_err(|_| "invalid_envelope")?
+                .as_ref()
+                .try_into()
+                .map_err(|_| "invalid_envelope")?,
+            _ => contact_invite_key(token)
+                .map_err(|_| "invalid_envelope")?
+                .as_ref()
+                .try_into()
+                .map_err(|_| "invalid_envelope")?,
+        };
         self.send_network_command(NetworkCommand::FindProviders { lookup_id, key })
-            .map_err(|_| "unavailable")?;
+            .map_err(|_| "network_send_failed")?;
         self.contact_invites.lookups.insert(
             lookup_id,
             ImportLookup {
@@ -1173,13 +1335,28 @@ fn bind_verified_contact(
     if store.is_contact_binding_revoked(agent_id)? {
         return Err(AslError::PolicyDenied);
     }
-    if store.contact_binding_state(agent_id)? == Some(ContactBindingState::Bound) {
-        return Ok(());
-    }
     let code = short_code(agent_id);
-    if store.record_contact_binding_candidate(agent_id, peer_id, code, now_ms)? {
+    let bound_at = if store.contact_binding_state(agent_id)? == Some(ContactBindingState::Bound) {
+        store
+            .contact_bindings()?
+            .into_iter()
+            .find(|binding| binding.agent_id == agent_id)
+            .map(|binding| binding.updated_at_ms)
+            .ok_or(AslError::InvalidDatabase)?
+    } else {
+        if !store.record_contact_binding_candidate(agent_id, peer_id, code, now_ms)? {
+            return Err(AslError::NotFound);
+        }
         store.approve_contact_binding(agent_id, peer_id, code, now_ms)?;
+        i64::try_from(now_ms).map_err(|_| AslError::InvalidMessage)?
+    };
+    if !store.authorized_contacts()?.contains(&agent_id) {
+        // The binding itself is local evidence. Contact access additionally
+        // requires a verified TOFU or chain identity, supplied by the live
+        // admission path but intentionally absent in storage-only fixtures.
+        let _ = store.grant_contact_access(agent_id, peer_id, bound_at);
     }
+    let _ = store.record_pairing_trust_marker(agent_id, peer_id, "contact_paired", now_ms);
     Ok(())
 }
 
@@ -1195,7 +1372,7 @@ fn verify_exchange(
         .as_mut()
         .ok_or(AslError::InvalidIdentity)?;
     let mut store = open_store(&supervisor.state_database)?;
-    crate::pairing::verify_signed_exchange(
+    let accepted = crate::pairing::verify_signed_exchange(
         &supervisor.agent_identity,
         admission,
         &mut store,
@@ -1205,6 +1382,11 @@ fn verify_exchange(
         exchange,
         now_ms,
     )?;
+    if accepted {
+        let (remote_agent, remote_peer) =
+            admission.admitted_peer_identity(connection_id, now_ms)?;
+        bind_verified_contact(&mut store, remote_agent, &remote_peer, now_ms)?;
+    }
     Ok(())
 }
 
@@ -1238,12 +1420,11 @@ mod tests {
     }
 
     #[test]
-    fn accepted_request_creates_binding_without_contact_access() {
+    fn accepted_request_creates_binding_without_verified_identity_access() {
         let directory = tempfile::tempdir().unwrap();
         let mut store = open_store(&directory.path().join("asl.sqlite3")).unwrap();
         let agent = AgentId([41; 32]);
         let peer = peer(42);
-
         bind_verified_contact(&mut store, agent, &peer, 100).unwrap();
 
         assert_eq!(

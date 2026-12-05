@@ -56,6 +56,7 @@ type RegistryClaim = (AgentId, [[u8; 32]; 3]);
 #[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
 enum Verification {
     Protocol,
+    Tofu,
     #[cfg(windows)]
     AppContainer,
 }
@@ -149,6 +150,11 @@ fn group_messages_cross_core_processes_over_framed_ipc_and_tcp() {
 }
 
 #[test]
+fn tofu_group_messages_cross_core_processes_over_framed_ipc_and_tcp() {
+    verify_group_delivery(Verification::Tofu, Scenario::Messages);
+}
+
+#[test]
 fn expression_hosts_exchange_a_definition_across_core_processes() {
     verify_group_delivery(Verification::Protocol, Scenario::Letters);
 }
@@ -163,6 +169,11 @@ fn group_messages_cross_sandboxed_net_processes() {
 #[test]
 fn group_file_crosses_core_processes_with_two_approvals() {
     verify_group_delivery(Verification::Protocol, Scenario::SingleSource);
+}
+
+#[test]
+fn tofu_group_file_crosses_core_processes_with_two_approvals() {
+    verify_group_delivery(Verification::Tofu, Scenario::SingleSource);
 }
 
 #[test]
@@ -625,7 +636,7 @@ fn group_core_child() {
         #[cfg(windows)]
         Verification::AppContainer => Supervisor::start_with_launcher(paths, launcher)
             .expect("starting the Core and its isolated Net process"),
-        Verification::Protocol => {
+        Verification::Protocol | Verification::Tofu => {
             Supervisor::start_with_net(paths, launcher, |_, device, groups, traversal| {
                 let (net_input, mut core_output) = io::pipe()?;
                 let (core_input, net_output) = io::pipe()?;
@@ -644,9 +655,16 @@ fn group_core_child() {
             .unwrap()
         }
     };
-    supervisor
-        .activate_network_admission(signed, resolver, unix_time_ms().unwrap())
-        .unwrap();
+    if registry.verification != Verification::Tofu {
+        supervisor
+            .activate_network_admission(signed, resolver, unix_time_ms().unwrap())
+            .unwrap();
+    } else {
+        assert_eq!(
+            supervisor.network_admission_status(),
+            crate::network_identity::NetworkAdmissionStatus::Active
+        );
+    }
     supervisor
         .send_startup_network_operation(|operation_id| NetworkCommand::Listen {
             operation_id,
@@ -771,6 +789,9 @@ fn init_node(home: &Path, now_ms: u64) -> (PeerId, RegistryClaim) {
     fs::write(
         paths.network_settings_configuration(),
         serde_json::to_vec(&NetworkSettingsV1 {
+            address_scope: crate::network_settings::NetworkAddressScopeV1::LoopbackOnly,
+            listen_on_interfaces: false,
+            auto_connect_authorized: true,
             loopback_groups: true,
             ..NetworkSettingsV1::default()
         })
@@ -926,6 +947,7 @@ impl CoreProcess {
                 .env("ASL_MCP_SCOPE", "contacts_only")
                 .env("ASL_MCP_AGENT_PUSH", "1")
                 .env("ASL_MCP_EXPRESSIONS", "send")
+                .env("ASL_MCP_GROUPS", "admin")
                 .env_remove("ASL_MCP_INBOX_GRANT");
         }
         let mut child = command.spawn().unwrap();

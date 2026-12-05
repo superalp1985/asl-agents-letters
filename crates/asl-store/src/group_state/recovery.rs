@@ -217,15 +217,25 @@ pub(super) fn require_member(
         return Err(AslError::InvalidDeviceCertificate);
     }
     let integer = |n| i64::try_from(n).map_err(|_| AslError::InvalidDeviceCertificate);
+    let authority = if chain_id == 0 {
+        "EXISTS(SELECT 1 FROM tofu_identity_bindings t
+          WHERE t.agent_id=d.agent_id AND t.sequence=?7
+            AND t.controller_address=?8 AND t.state_commitment=?9)"
+    } else {
+        "EXISTS(SELECT 1 FROM identity_registry_states r
+          WHERE r.agent_id=d.agent_id AND r.chain_id=?6 AND r.sequence=?7
+            AND r.controller_address=?8 AND r.state_commitment=?9 AND r.status='active')"
+    };
     let matches: bool = db
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM device_identities d JOIN peers p USING(peer_id,agent_id)
-             JOIN identity_registry_states r USING(agent_id) JOIN agents a USING(agent_id)
-             WHERE d.peer_id=?1 AND d.agent_id=?2 AND d.revoked_at_ms IS NULL
-               AND d.certificate_serial=?3 AND d.certificate_expires_ms=?4 AND d.certificate_cbor=?5
-               AND r.chain_id=?6 AND r.sequence=?7 AND r.controller_address=?8
-               AND r.state_commitment=?9 AND r.status='active'
-               AND a.identity_state IN ('pending_anchor','verified'))",
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM device_identities d
+                 JOIN peers p USING(peer_id,agent_id) JOIN agents a USING(agent_id)
+                 WHERE d.peer_id=?1 AND d.agent_id=?2 AND d.revoked_at_ms IS NULL
+                   AND d.certificate_serial=?3 AND d.certificate_expires_ms=?4
+                   AND d.certificate_cbor=?5 AND {authority}
+                   AND a.identity_state IN ('pending_anchor','verified'))"
+            ),
             params![
                 peer_text(&cert.peer_id),
                 agent_text(cert.agent_id),

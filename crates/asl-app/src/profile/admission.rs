@@ -24,7 +24,10 @@ use crate::{
     transfer::{MatchedBulkResponse, VerifiedFetchManifest},
 };
 
-use super::{DeviceSession, RecordHistory, serve_local_identity_proof, sign_record};
+use super::{
+    AdmissionResolver, DeviceSession, RecordHistory, TofuIdentityResolver,
+    serve_local_identity_proof, sign_record,
+};
 
 mod group_rooms;
 pub use group_rooms::{
@@ -46,7 +49,7 @@ pub struct CoreAdmission {
     local_signed_directory: Vec<u8>,
     local_directory_lease: DirectoryLease,
     local_controller: Option<[u8; 20]>,
-    resolver: DurableIdentityResolver,
+    resolver: AdmissionResolver,
     peers: HashMap<[u8; 16], PeerAdmission>,
     blocked_agents: std::collections::HashSet<AgentId>,
     dht_histories: HashMap<AgentId, RecordHistory>,
@@ -299,6 +302,7 @@ impl CoreAdmission {
             major: ASL_PROTOCOL_MAJOR,
             minor: ASL_PROTOCOL_MINOR,
             features: vec![Feature::ActNl, Feature::ShardForward],
+            signed_directory: None,
         };
         let mut admission = Self::new(
             local_peer_id,
@@ -316,6 +320,53 @@ impl CoreAdmission {
         Ok(admission)
     }
 
+    pub fn for_tofu_local_identity(
+        identity: &crate::identity::AgentIdentity,
+        local_peer_id: PeerId,
+        local_signed_directory: Vec<u8>,
+        store: Store,
+        now_ms: u64,
+    ) -> Result<Self, AslError> {
+        let signed = decode_record(&local_signed_directory)?;
+        let RecordPayload::DeviceDirectory(directory) = signed.record.payload else {
+            return Err(AslError::InvalidDeviceCertificate);
+        };
+        if directory.agent_id != identity.agent_id() {
+            return Err(AslError::InvalidIdentity);
+        }
+        let device_certificate = directory
+            .devices
+            .into_iter()
+            .find(|certificate| certificate.peer_id == local_peer_id)
+            .ok_or(AslError::InvalidDeviceCertificate)?;
+        let local_hello = Hello {
+            message_id: Id128(fresh_id()?),
+            agent_id: identity.agent_id(),
+            peer_id: local_peer_id.clone(),
+            device_certificate,
+            major: ASL_PROTOCOL_MAJOR,
+            minor: ASL_PROTOCOL_MINOR,
+            features: vec![Feature::ActNl, Feature::ShardForward],
+            signed_directory: Some(local_signed_directory.clone()),
+        };
+        let mut resolver = TofuIdentityResolver::open(store)?;
+        resolver.admit_directory(
+            &local_signed_directory,
+            Some(identity.agent_id()),
+            Some(identity.controller_address()),
+            now_ms,
+        )?;
+        let mut admission = Self::new_with_resolver(
+            local_peer_id,
+            local_hello,
+            local_signed_directory,
+            AdmissionResolver::Tofu(resolver),
+            now_ms,
+        )?;
+        admission.local_controller = Some(identity.controller_address());
+        Ok(admission)
+    }
+
     /// The local advertisement must already be represented by an active,
     /// locally verified registry state and a signed directory containing its
     /// exact device certificate.
@@ -323,7 +374,23 @@ impl CoreAdmission {
         local_peer_id: PeerId,
         local_hello: Hello,
         local_signed_directory: Vec<u8>,
-        mut resolver: DurableIdentityResolver,
+        resolver: DurableIdentityResolver,
+        now_ms: u64,
+    ) -> Result<Self, AslError> {
+        Self::new_with_resolver(
+            local_peer_id,
+            local_hello,
+            local_signed_directory,
+            AdmissionResolver::Chain(Box::new(resolver)),
+            now_ms,
+        )
+    }
+
+    fn new_with_resolver(
+        local_peer_id: PeerId,
+        local_hello: Hello,
+        local_signed_directory: Vec<u8>,
+        mut resolver: AdmissionResolver,
         now_ms: u64,
     ) -> Result<Self, AslError> {
         if local_hello.major != 1
@@ -333,9 +400,10 @@ impl CoreAdmission {
         {
             return Err(AslError::InvalidIdentity);
         }
-        if !resolver
-            .retain_local_identity(local_hello.agent_id, None, now_ms / 1_000)
-            .map_err(|_| AslError::InvalidIdentity)?
+        if let AdmissionResolver::Chain(resolver) = &mut resolver
+            && !resolver
+                .retain_local_identity(local_hello.agent_id, None, now_ms / 1_000)
+                .map_err(|_| AslError::InvalidIdentity)?
         {
             return Err(AslError::InvalidIdentity);
         }
@@ -388,15 +456,18 @@ impl CoreAdmission {
         proof: &crate::chain::IdentityProofV1,
         now_ms: u64,
     ) -> Result<bool, AslError> {
+        let AdmissionResolver::Chain(resolver) = &mut self.resolver else {
+            return Err(AslError::InvalidIdentity);
+        };
         let agent_id = self.local_hello.agent_id;
         let now_secs = now_ms / 1_000;
-        self.resolver
+        resolver
             .update_light_client(light_client, now_secs)
             .map_err(|_| AslError::InvalidIdentity)?;
         let Some(controller) = self.local_controller else {
             return Err(AslError::InvalidIdentity);
         };
-        self.resolver
+        resolver
             .accept_local_refresh_proof(agent_id, controller, proof, now_secs)
             .map_err(|_| AslError::InvalidIdentity)
     }
@@ -406,7 +477,12 @@ impl CoreAdmission {
     }
 
     pub(crate) fn local_chain_is_current(&self, now_ms: u64) -> bool {
-        self.resolver.local_identity_is_current(now_ms / 1_000)
+        self.resolver
+            .local_identity_is_current(self.local_hello.agent_id, now_ms)
+    }
+
+    pub(crate) fn uses_tofu(&self) -> bool {
+        self.resolver.is_tofu()
     }
 
     fn local_is_current(&self, now_ms: u64) -> bool {
@@ -510,6 +586,10 @@ impl CoreAdmission {
             .record_issued_at_ms
             .checked_add(DEVICE_DIRECTORY_RENEWAL_MS)
             .is_none_or(|deadline| now_ms >= deadline)
+    }
+
+    pub(crate) fn local_directory_bytes(&self) -> &[u8] {
+        &self.local_signed_directory
     }
 
     pub(crate) fn update_local_device_directory_source(
@@ -725,7 +805,8 @@ impl CoreAdmission {
             | NetworkEvent::RouteChanged { .. }
             | NetworkEvent::DhtProviders { .. }
             | NetworkEvent::DhtProviderObserved { .. }
-            | NetworkEvent::GossipReceived { .. } => {}
+            | NetworkEvent::GossipReceived { .. }
+            | NetworkEvent::BlobResponse { .. } => {}
             NetworkEvent::DhtRecordCandidate {
                 candidate_id,
                 key,
@@ -764,11 +845,15 @@ impl CoreAdmission {
                     self.close(connection_id, &mut batch);
                     return batch;
                 }
+                let Some(resolver) = self.resolver.chain_mut() else {
+                    self.close(connection_id, &mut batch);
+                    return batch;
+                };
                 let response = serve_local_identity_proof(
                     &self.local_hello,
                     &self.local_signed_directory,
                     &request,
-                    &mut self.resolver,
+                    resolver,
                     now_ms,
                 );
                 match response {
@@ -1043,8 +1128,18 @@ impl CoreAdmission {
             batch.commands.push(reject());
             return;
         }
-        let Ok(verified) = super::verify_record(&value, agent_id, now_ms, &mut self.resolver)
-        else {
+        let verified = if kind == RecordKind::DeviceDirectory && self.resolver.is_tofu() {
+            self.resolver
+                .tofu_mut()
+                .and_then(|resolver| {
+                    resolver
+                        .admit_directory(&value, Some(agent_id), None, now_ms)
+                        .ok()
+                })
+        } else {
+            super::verify_record(&value, agent_id, now_ms, &mut self.resolver).ok()
+        };
+        let Some(verified) = verified else {
             batch.commands.push(reject());
             return;
         };
@@ -1236,13 +1331,67 @@ impl CoreAdmission {
                 return;
             }
         };
+        if self.resolver.is_tofu() {
+            let Some(signed_directory) = hello.signed_directory.clone() else {
+                self.close(connection_id, batch);
+                return;
+            };
+            let mut history = history;
+            let verified = self
+                .resolver
+                .tofu_mut()
+                .and_then(|resolver| {
+                    self.peers.get_mut(&connection_id).and_then(|peer| {
+                        peer.session
+                            .accept_tofu_hello(
+                                &hello,
+                                &signed_directory,
+                                &mut history,
+                                resolver,
+                                now_ms,
+                            )
+                            .ok()
+                    })
+                });
+            let Some(verified) = verified else {
+                self.close(connection_id, batch);
+                return;
+            };
+            let Some(peer) = self.peers.get_mut(&connection_id) else {
+                self.close(connection_id, batch);
+                return;
+            };
+            let agent_id = hello.agent_id;
+            let peer_id = peer.session.peer_id().clone();
+            peer.remote_hello = Some(hello);
+            peer.history = Some(history);
+            peer.admitted_agent = Some(agent_id);
+            if let Some(response_id) = response_id {
+                batch.commands.push(NetworkCommand::ReplyControl {
+                    connection_id,
+                    response_id,
+                    response: WireFrame::Hello(self.local_hello.clone()),
+                });
+            }
+            self.observe_admitted_mls_directory(&verified);
+            batch.events.push(AdmittedNetworkEvent::PeerAdmitted {
+                connection_id,
+                peer_id,
+                agent_id,
+            });
+            return;
+        }
+        let Some(resolver) = self.resolver.chain() else {
+            self.close(connection_id, batch);
+            return;
+        };
         let proof_request = match self
             .peers
             .get_mut(&connection_id)
             .ok_or(AslError::InvalidIdentity)
             .and_then(|peer| {
                 peer.session
-                    .begin_network_hello_ipc(hello.clone(), &self.resolver, now_ms)
+                    .begin_network_hello_ipc(hello.clone(), resolver, now_ms)
                     .map_err(|_| AslError::InvalidIdentity)
             }) {
             Ok(request) => request,
@@ -1336,13 +1485,17 @@ impl CoreAdmission {
         now_ms: u64,
         batch: &mut AdmissionBatch,
     ) {
+        let Some(resolver) = self.resolver.chain_mut() else {
+            self.close(connection_id, batch);
+            return;
+        };
         let verified = self.peers.get_mut(&connection_id).and_then(|peer| {
             peer.session
                 .finish_network_hello_ipc(
                     connection_id,
                     &proof,
                     peer.history.as_mut()?,
-                    &mut self.resolver,
+                    resolver,
                     now_ms,
                 )
                 .ok()
@@ -1553,7 +1706,7 @@ impl CoreAdmission {
         let device_key = transport_ed25519_key(&source.peer)?;
         store.register_transfer_peer(
             &source,
-            self.resolver.deployment().chain_id,
+            self.resolver.chain_id(),
             &hello.device_certificate,
             device_key,
             now_ms,

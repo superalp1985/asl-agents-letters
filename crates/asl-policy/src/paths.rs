@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
+use std::fs;
 use std::io::{self, Read, Seek, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 #[cfg(windows)]
 use std::path::{Component, Prefix};
 #[cfg(target_os = "linux")]
@@ -71,6 +72,36 @@ impl SourceRules {
             max_file_bytes,
         })
     }
+}
+
+pub fn canonicalize_existing_local_path(path: &Path) -> Result<PathBuf, AslError> {
+    if !path.is_absolute() || !path.is_dir() {
+        return Err(AslError::NotFound);
+    }
+    for component in path.ancestors() {
+        let metadata = fs::symlink_metadata(component)?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Err(AslError::InvalidStorageRoot);
+            }
+        }
+        #[cfg(not(windows))]
+        if metadata.file_type().is_symlink() {
+            return Err(AslError::InvalidStorageRoot);
+        }
+    }
+    let canonical = path.canonicalize()?;
+    #[cfg(windows)]
+    {
+        let text = canonical.to_string_lossy();
+        if let Some(path) = text.strip_prefix(r"\\?\") {
+            return Ok(PathBuf::from(path));
+        }
+    }
+    Ok(canonical)
 }
 
 /// A local filesystem capability. The broker must separately authorize the
