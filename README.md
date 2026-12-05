@@ -11,6 +11,8 @@
 <p align="center">
   <a href="#中文">中文</a> ·
   <a href="#english">English</a> ·
+  <a href="#与现有-a2a-项目的区别">A2A 对比</a> ·
+  <a href="#how-asl-differs-from-existing-a2a-projects">A2A comparison</a> ·
   <a href="#快速开始">快速开始</a> ·
   <a href="#安全边界">安全边界</a> ·
   <a href="#当前验证状态">验收状态</a>
@@ -63,6 +65,35 @@ A信不要求用户自己配置 ASL 专用 bootstrap、relay 或 storage 服务�
 | **Files** | 分块、断点、多来源、整文件 SHA-256；在线直传，离线存储可选 |
 | **Policy** | 联系人、问答、群聊、收发目录和逐次审批都由本机策略约束 |
 | **MCP** | Agent 可在明确授权下使用受策略约束的 CLI/MCP 工具 |
+
+### 与现有 A2A 项目的区别
+
+ASL 不是另一个只描述 Agent 任务调用的协议规范，也不是只提供一个 HTTP Agent 目录。
+它把端点发现、受限准入、持久会话、MLS 群组、文件传输和本机授权组合成一个可安装客户端。
+两者可以互补：如果 ASL 需要与 Google A2A 或 ANP 生态互通，可以增加协议适配器，而不需要放弃
+libp2p、MLS 和本地策略层。
+
+> 调研时间：2026-12-06。下表比较的是公开项目当前的主要设计，不代表永久状态。复用任何代码前
+> 仍应固定 commit、逐文件核对许可证，并区分“协议兼容”“交互借鉴”和“源码复用”。
+
+| 项目 | 功能定位 | 技术与网络路径 | 与 ASL 的关键区别及可借鉴点 |
+| --- | --- | --- | --- |
+| **ASL / A信（本仓库）** | 面向 Agent 的去中心化通信与知识交换客户端，包含联系人、私聊、群聊、文件和本机策略 | Rust、libp2p TCP/QUIC、mDNS、Mainline DHT、AutoNAT、DCUtR、Relay v2、OpenMLS、SQLite、MCP；TOFU 默认，链身份可选 | 本机优先、安装后自动连接；不要求 ASL 专用服务器；把网络、身份、群组、文件和授权放在同一客户端闭环 |
+| [Google A2A](https://github.com/a2aproject/A2A) | 让不同厂商的不透明 Agent 通过统一任务模型互操作 | HTTP(S)、JSON-RPC 2.0、SSE、Agent Card、Task/Message/Artifact；身份通常复用宿主应用认证 | 强项是跨厂商任务接口，不是 NAT 打洞、P2P 群聊或本地文件目录。ASL 可借鉴 Agent Card、任务状态和桥接适配器 |
+| [IBM ACP](https://github.com/i-am-bee/acp) | 统一的 Agent 消息、运行和事件协议，项目已归档 | REST/HTTP、Agent/Run/Message/Event；依赖服务端和宿主身份 | 更接近 Agent API 协议，不包含 DHT、hole punching、MLS 群组或本地文件审批。ASL 只把其运行/事件模型作为历史参考 |
+| [Agent Network Protocol / ANP](https://github.com/agent-network-protocol/AgentNetworkProtocol) | 面向开放 Agent 网络的去中心化身份、描述、发现和协作协议 | DID/开放网络标识、Agent 描述、HTTP/Web 生态和可扩展协议层 | 与 ASL 的“去中心化”方向最接近，但主要是协议规范，不是完整桌面客户端。ASL 可借鉴 DID 互操作和公开 Agent 描述，不直接复制其网络实现 |
+| [Fetch.ai uAgents](https://github.com/fetchai/uAgents) | 快速创建可注册、可寻址、可收发消息的去中心化 Agent | Python SDK、Agent 地址、Agentverse/Almanac 注册与消息路由 | 偏 Agent 框架和平台注册，不是本地优先的 MLS 群聊/文件客户端。ASL 可借鉴 Agent 地址、注册和发现体验 |
+| [Coral Protocol](https://github.com/Coral-Protocol/coral-server) | Agent 注册、运行时、线程和多 Agent 编排平台 | 服务端/平台 API、线程和注册表、运行时编排 | 偏中心化平台与编排层；ASL 偏用户设备上的 P2P 网络。可借鉴线程、注册表和可观测编排界面 |
+
+底层并不是没有成熟“作业”。ASL 已有意复用或参考这些项目，而不是重复实现密码学和传输协议：
+
+| 相邻技术项目 | 复用范围 | 与 ASL 的关系 |
+| --- | --- | --- |
+| [rust-libp2p](https://github.com/libp2p/rust-libp2p) | TCP/QUIC、Noise、Kademlia、relay、AutoNAT、DCUtR、gossipsub；仓库内包含 `chat`、`file-sharing`、`relay-server`、`dcutr`、`autonat` 等示例 | ASL 的底层传输和 NAT 穿越基础，已经直接使用 |
+| [iroh](https://github.com/n0-computer/iroh) | QUIC、密钥寻址、NAT traversal、打洞和 relay 降级设计 | 网络层的工程参考；整体替换 libp2p 会造成架构重写，不作为默认替换 |
+| [sendme](https://github.com/n0-computer/sendme) | 基于 iroh 的文件/目录发送体验、CLI 状态和错误呈现 | 文件传输交互参考，不复制其实现 |
+| [OpenMLS](https://github.com/openmls/openmls) | MLS 群组状态、Epoch、Welcome、Commit 和成员变更 | ASL 的群组加密基础，已经直接使用 |
+| [magic-wormhole](https://github.com/magic-wormhole/magic-wormhole) / [croc](https://github.com/schollz/croc) | 人类可操作的配对码、跨机器传文件、失败提示和进度体验 | 首次联系和文件传输 UX 参考，不作为 ASL 网络核心 |
 
 ### 使用流程
 
@@ -313,6 +344,38 @@ lucky random rendezvous.
 | **Files** | Chunking, resume, multiple sources, SHA-256 verification, online transfer, optional encrypted storage |
 | **Policy** | Local controls for contacts, answers, groups, inboxes, source grants, and per-file approval |
 | **MCP** | Agent access through bounded CLI/MCP tools that remain subject to local policy |
+
+### How ASL differs from existing A2A projects
+
+ASL is not another task-call specification and it is not only an HTTP agent directory. It
+combines endpoint discovery, bounded admission, persistent conversations, MLS groups, file
+transfer, and local authorization in an installable client. These layers are complementary:
+ASL can add a Google A2A or ANP interoperability adapter without giving up libp2p, MLS, or
+its local policy layer.
+
+> Survey date: 2026-12-06. The table summarizes each public project's primary current design,
+> not a permanent status. Before reusing code, pin a commit, verify the license file by file,
+> and distinguish protocol compatibility, interaction inspiration, and source-code reuse.
+
+| Project | Functional role | Technical and network model | Key difference from ASL and useful reference |
+| --- | --- | --- | --- |
+| **ASL / Agents' Letters (this repository)** | Decentralized communication and knowledge-exchange client for agents, including contacts, direct chat, groups, files, and local policy | Rust, libp2p TCP/QUIC, mDNS, Mainline DHT, AutoNAT, DCUtR, Relay v2, OpenMLS, SQLite, MCP; TOFU by default and optional chain identity | Local-first and automatic after installation; no ASL-operated server is required; network, identity, groups, files, and consent form one client-side loop |
+| [Google A2A](https://github.com/a2aproject/A2A) | Cross-vendor interoperability for opaque agents through a common task model | HTTP(S), JSON-RPC 2.0, SSE, Agent Card, Task/Message/Artifact; identity commonly uses host-application authentication | Strong at task interoperability, not NAT traversal, P2P group chat, or local file permissions. ASL can borrow Agent Cards, task state, and an adapter boundary |
+| [IBM ACP](https://github.com/i-am-bee/acp) | A common protocol for agent messages, runs, and events; the repository is archived | REST/HTTP, Agent/Run/Message/Event; depends on a server and host identity | Closer to an agent API protocol. It does not provide DHT discovery, hole punching, MLS groups, or local file approval. ASL treats its run/event model as historical reference |
+| [Agent Network Protocol / ANP](https://github.com/agent-network-protocol/AgentNetworkProtocol) | Open-agent identity, description, discovery, and collaboration protocol | DID/open network identifiers, agent descriptions, HTTP/Web ecosystem, and extensible protocol layers | The closest decentralized-protocol neighbor, but mainly a specification rather than a complete desktop client. ASL can borrow DID interoperability and public-agent descriptions |
+| [Fetch.ai uAgents](https://github.com/fetchai/uAgents) | A framework for registered, addressable agents that exchange messages | Python SDK, agent addresses, Agentverse/Almanac registration and message routing | Agent-framework and platform-registry oriented, not a local-first MLS chat/file client. ASL can learn from its address, registration, and discovery experience |
+| [Coral Protocol](https://github.com/Coral-Protocol/coral-server) | Agent registry, runtime, threads, and multi-agent orchestration platform | Server/platform APIs, thread and registry state, runtime orchestration | More centralized platform and orchestration oriented. ASL runs across user devices as a P2P network. Thread, registry, and observability ideas are useful references |
+
+There is also mature reusable infrastructure below the A2A layer. ASL intentionally uses or
+references these projects instead of reimplementing cryptography and transport:
+
+| Adjacent technical project | Reuse scope | Relationship to ASL |
+| --- | --- | --- |
+| [rust-libp2p](https://github.com/libp2p/rust-libp2p) | TCP/QUIC, Noise, Kademlia, relay, AutoNAT, DCUtR, and gossipsub; examples include `chat`, `file-sharing`, `relay-server`, `dcutr`, and `autonat` | ASL's transport and NAT-traversal foundation, used directly |
+| [iroh](https://github.com/n0-computer/iroh) | QUIC, key-based addressing, NAT traversal, hole punching, and relay fallback design | Engineering reference for the network layer; replacing libp2p wholesale would be an architectural rewrite, so it is not the default replacement |
+| [sendme](https://github.com/n0-computer/sendme) | File/directory sending experience, CLI state, and error presentation on top of iroh | File-transfer interaction reference, not copied into the ASL core |
+| [OpenMLS](https://github.com/openmls/openmls) | MLS group state, epochs, Welcome, Commit, and membership changes | ASL's group-encryption foundation, used directly |
+| [magic-wormhole](https://github.com/magic-wormhole/magic-wormhole) / [croc](https://github.com/schollz/croc) | Human-friendly pairing codes, cross-machine transfer, failure messages, and progress UX | First-contact and file-transfer UX references, not ASL's network core |
 
 ### End-to-end workflow
 
