@@ -615,7 +615,9 @@ pub fn decode_frame(
         return Err(AslError::InvalidMessage);
     }
     let (kind, body_len) = decode_header(
-        bytes[..HEADER_BYTES].try_into().unwrap(),
+        bytes[..HEADER_BYTES]
+            .try_into()
+            .map_err(|_| AslError::InvalidMessage)?,
         expected_sender,
         receiver,
         expected_sequence,
@@ -637,8 +639,16 @@ fn decode_header(
     expected_sequence: u64,
 ) -> Result<(u8, usize), AslError> {
     let kind = header[7];
-    let sequence = u64::from_be_bytes(header[8..16].try_into().unwrap());
-    let body_len = u32::from_be_bytes(header[16..20].try_into().unwrap()) as usize;
+    let sequence = u64::from_be_bytes(
+        header[8..16]
+            .try_into()
+            .map_err(|_| AslError::InvalidMessage)?,
+    );
+    let body_len = u32::from_be_bytes(
+        header[16..20]
+            .try_into()
+            .map_err(|_| AslError::InvalidMessage)?,
+    ) as usize;
     if header[..4] != MAGIC
         || header[4..6] != VERSION.to_be_bytes()
         || header[6] != expected_sender as u8
@@ -1593,15 +1603,21 @@ fn decode_message(kind: u8, body: &[u8]) -> Result<IpcMessage, AslError> {
         2 if body.is_empty() => Ok(IpcMessage::Shutdown),
         3 if body.is_empty() => Ok(IpcMessage::Stopped),
         4 if body.len() == 8 => Ok(IpcMessage::Ping {
-            nonce: u64::from_be_bytes(body.try_into().unwrap()),
+            nonce: u64::from_be_bytes(body.try_into().map_err(|_| AslError::InvalidMessage)?),
         }),
         5 if body.len() == 8 => Ok(IpcMessage::Pong {
-            nonce: u64::from_be_bytes(body.try_into().unwrap()),
+            nonce: u64::from_be_bytes(body.try_into().map_err(|_| AslError::InvalidMessage)?),
         }),
         6 if body.len() >= TASK_BODY_HEADER_BYTES => {
-            let task_id = body[..16].try_into().unwrap();
+            let task_id = body[..16]
+                .try_into()
+                .map_err(|_| AslError::InvalidMessage)?;
             let operation = WorkerOperation::from_wire(body[16])?;
-            let payload_len = u32::from_be_bytes(body[17..21].try_into().unwrap()) as usize;
+            let payload_len = u32::from_be_bytes(
+                body[17..21]
+                    .try_into()
+                    .map_err(|_| AslError::InvalidMessage)?,
+            ) as usize;
             let expected_len = TASK_BODY_HEADER_BYTES
                 .checked_add(payload_len)
                 .ok_or(AslError::InvalidMessage)?;
@@ -1615,9 +1631,15 @@ fn decode_message(kind: u8, body: &[u8]) -> Result<IpcMessage, AslError> {
             })
         }
         41 if body.len() >= TASK_BODY_HEADER_BYTES => {
-            let task_id = body[..16].try_into().unwrap();
+            let task_id = body[..16]
+                .try_into()
+                .map_err(|_| AslError::InvalidMessage)?;
             let operation = ExtractorOperation::from_wire(body[16])?;
-            let payload_len = u32::from_be_bytes(body[17..21].try_into().unwrap()) as usize;
+            let payload_len = u32::from_be_bytes(
+                body[17..21]
+                    .try_into()
+                    .map_err(|_| AslError::InvalidMessage)?,
+            ) as usize;
             let expected_len = TASK_BODY_HEADER_BYTES
                 .checked_add(payload_len)
                 .ok_or(AslError::InvalidMessage)?;
@@ -1631,9 +1653,15 @@ fn decode_message(kind: u8, body: &[u8]) -> Result<IpcMessage, AslError> {
             })
         }
         42 if body.len() >= 21 => {
-            let task_id = body[..16].try_into().unwrap();
+            let task_id = body[..16]
+                .try_into()
+                .map_err(|_| AslError::InvalidMessage)?;
             let status = ExtractorStatus::from_wire(body[16])?;
-            let payload_len = u32::from_be_bytes(body[17..21].try_into().unwrap()) as usize;
+            let payload_len = u32::from_be_bytes(
+                body[17..21]
+                    .try_into()
+                    .map_err(|_| AslError::InvalidMessage)?,
+            ) as usize;
             let expected_len = 21usize
                 .checked_add(payload_len)
                 .ok_or(AslError::InvalidMessage)?;
@@ -1650,87 +1678,125 @@ fn decode_message(kind: u8, body: &[u8]) -> Result<IpcMessage, AslError> {
             })
         }
         7 if body.len() == 17 => Ok(IpcMessage::TaskResult {
-            task_id: body[..16].try_into().unwrap(),
+            task_id: body[..16]
+                .try_into()
+                .map_err(|_| AslError::InvalidMessage)?,
             status: TaskStatus::from_wire(body[16])?,
         }),
         8 if body.len() == 16 => Ok(IpcMessage::TaskStarted {
-            task_id: body.try_into().unwrap(),
+            task_id: body.try_into().map_err(|_| AslError::InvalidMessage)?,
         }),
         9 if body.len() == 16 => Ok(IpcMessage::TaskContinue {
-            task_id: body.try_into().unwrap(),
+            task_id: body.try_into().map_err(|_| AslError::InvalidMessage)?,
         }),
         10 if body.len() >= 18 => {
-            let peer_length = u16::from_be_bytes(body[16..18].try_into().unwrap()) as usize;
+            let peer_length = u16::from_be_bytes(
+                body[16..18]
+                    .try_into()
+                    .map_err(|_| AslError::InvalidMessage)?,
+            ) as usize;
             if body.len() != 18 + peer_length {
                 return Err(AslError::InvalidMessage);
             }
             let peer_id =
                 PeerId::from_bytes(body[18..].to_vec()).map_err(|_| AslError::InvalidMessage)?;
             Ok(IpcMessage::PeerAuthenticated {
-                connection_id: body[..16].try_into().unwrap(),
+                connection_id: body[..16]
+                    .try_into()
+                    .map_err(|_| AslError::InvalidMessage)?,
                 peer_id,
             })
         }
         11 if body.len() == 16 => Ok(IpcMessage::PeerDisconnected {
-            connection_id: body.try_into().unwrap(),
+            connection_id: body.try_into().map_err(|_| AslError::InvalidMessage)?,
         }),
         12 if body.len() >= 36 => Ok(IpcMessage::IdentityProofRequested {
-            connection_id: body[..16].try_into().unwrap(),
-            response_id: body[16..32].try_into().unwrap(),
+            connection_id: body[..16]
+                .try_into()
+                .map_err(|_| AslError::InvalidMessage)?,
+            response_id: body[16..32]
+                .try_into()
+                .map_err(|_| AslError::InvalidMessage)?,
             request: decode_identity_request(&body[32..])?,
         }),
         13 if body.len() >= 20 => Ok(IpcMessage::IdentityProofReceived {
-            connection_id: body[..16].try_into().unwrap(),
+            connection_id: body[..16]
+                .try_into()
+                .map_err(|_| AslError::InvalidMessage)?,
             proof: decode_identity_proof(&body[16..])?,
         }),
         46 if body.len() >= 36 => Ok(IpcMessage::PairingInviteRequested {
-            connection_id: body[..16].try_into().unwrap(),
-            response_id: body[16..32].try_into().unwrap(),
+            connection_id: body[..16]
+                .try_into()
+                .map_err(|_| AslError::InvalidMessage)?,
+            response_id: body[16..32]
+                .try_into()
+                .map_err(|_| AslError::InvalidMessage)?,
             invite: decode_pairing_invite(&body[32..])?,
         }),
         47 if body.len() >= 40 => {
             let (invite, invite_length) = decode_pairing_invite_prefix(&body[32..])?;
             let exchange_offset = 32 + invite_length;
             let exchange = decode_pairing_exchange(&body[exchange_offset..])?;
-            let request_id: [u8; 16] = body[16..32].try_into().unwrap();
+            let request_id: [u8; 16] = body[16..32]
+                .try_into()
+                .map_err(|_| AslError::InvalidMessage)?;
             if request_id != invite.invite_id.0 || exchange.exchange_id != invite.invite_id {
                 return Err(AslError::InvalidMessage);
             }
             Ok(IpcMessage::PairingExchangeReceived {
-                connection_id: body[..16].try_into().unwrap(),
+                connection_id: body[..16]
+                    .try_into()
+                    .map_err(|_| AslError::InvalidMessage)?,
                 request_id,
                 invite,
                 exchange,
             })
         }
         14 if body.len() >= 20 => Ok(IpcMessage::RequestIdentityProof {
-            connection_id: body[..16].try_into().unwrap(),
+            connection_id: body[..16]
+                .try_into()
+                .map_err(|_| AslError::InvalidMessage)?,
             request: decode_identity_request(&body[16..])?,
         }),
         48 if body.len() >= 36 => {
-            let request_id: [u8; 16] = body[16..32].try_into().unwrap();
+            let request_id: [u8; 16] = body[16..32]
+                .try_into()
+                .map_err(|_| AslError::InvalidMessage)?;
             let invite = decode_pairing_invite(&body[32..])?;
             if request_id != invite.invite_id.0 {
                 return Err(AslError::InvalidMessage);
             }
             Ok(IpcMessage::RequestPairing {
-                connection_id: body[..16].try_into().unwrap(),
+                connection_id: body[..16]
+                    .try_into()
+                    .map_err(|_| AslError::InvalidMessage)?,
                 request_id,
                 invite,
             })
         }
         15 if body.len() >= 36 => Ok(IpcMessage::ReplyIdentityProof {
-            connection_id: body[..16].try_into().unwrap(),
-            response_id: body[16..32].try_into().unwrap(),
+            connection_id: body[..16]
+                .try_into()
+                .map_err(|_| AslError::InvalidMessage)?,
+            response_id: body[16..32]
+                .try_into()
+                .map_err(|_| AslError::InvalidMessage)?,
             proof: decode_identity_proof(&body[32..])?,
         }),
         49 if body.len() >= 36 => Ok(IpcMessage::ReplyPairing {
-            connection_id: body[..16].try_into().unwrap(),
-            response_id: body[16..32].try_into().unwrap(),
+            connection_id: body[..16]
+                .try_into()
+                .map_err(|_| AslError::InvalidMessage)?,
+            response_id: body[16..32]
+                .try_into()
+                .map_err(|_| AslError::InvalidMessage)?,
             exchange: decode_pairing_exchange(&body[32..])?,
         }),
         16 if body.len() >= 3 => {
-            let peer_length = u16::from_be_bytes(body[..2].try_into().unwrap()) as usize;
+            let peer_length =
+                u16::from_be_bytes(body[..2].try_into().map_err(|_| AslError::InvalidMessage)?)
+                    as usize;
             if body.len() != 2 + peer_length {
                 return Err(AslError::InvalidMessage);
             }
@@ -1745,15 +1811,23 @@ fn decode_message(kind: u8, body: &[u8]) -> Result<IpcMessage, AslError> {
                 return Err(AslError::InvalidMessage);
             }
             Ok(IpcMessage::Listen {
-                operation_id: body[..16].try_into().unwrap(),
+                operation_id: body[..16]
+                    .try_into()
+                    .map_err(|_| AslError::InvalidMessage)?,
                 kind,
                 address,
             })
         }
         78 if body.len() == 19 && body[..16] != [0; 16] => Ok(IpcMessage::ListenLan {
-            operation_id: body[..16].try_into().unwrap(),
+            operation_id: body[..16]
+                .try_into()
+                .map_err(|_| AslError::InvalidMessage)?,
             kind: decode_transport_kind(body[16])?,
-            port: u16::from_be_bytes(body[17..19].try_into().unwrap()),
+            port: u16::from_be_bytes(
+                body[17..19]
+                    .try_into()
+                    .map_err(|_| AslError::InvalidMessage)?,
+            ),
         }),
         18 if body.len() >= 26 => {
             let kind = decode_transport_kind(body[16])?;
@@ -1765,7 +1839,7 @@ fn decode_message(kind: u8, body: &[u8]) -> Result<IpcMessage, AslError> {
             let peer_length = u16::from_be_bytes(
                 body[peer_length_offset..peer_length_offset + 2]
                     .try_into()
-                    .unwrap(),
+                    .map_err(|_| AslError::InvalidMessage)?,
             ) as usize;
             let peer_offset = peer_length_offset + 2;
             if body.len() != peer_offset + peer_length {
@@ -1774,14 +1848,20 @@ fn decode_message(kind: u8, body: &[u8]) -> Result<IpcMessage, AslError> {
             let peer_id = PeerId::from_bytes(body[peer_offset..].to_vec())
                 .map_err(|_| AslError::InvalidMessage)?;
             Ok(IpcMessage::Dial {
-                operation_id: body[..16].try_into().unwrap(),
+                operation_id: body[..16]
+                    .try_into()
+                    .map_err(|_| AslError::InvalidMessage)?,
                 kind,
                 address,
                 peer_id,
             })
         }
         34 if body.len() >= 19 => {
-            let address_len = u16::from_be_bytes(body[16..18].try_into().unwrap()) as usize;
+            let address_len = u16::from_be_bytes(
+                body[16..18]
+                    .try_into()
+                    .map_err(|_| AslError::InvalidMessage)?,
+            ) as usize;
             if address_len == 0
                 || address_len > MAX_RELAY_ENDPOINT_BYTES
                 || body.len() != 18 + address_len
@@ -1789,26 +1869,36 @@ fn decode_message(kind: u8, body: &[u8]) -> Result<IpcMessage, AslError> {
                 return Err(AslError::InvalidMessage);
             }
             Ok(IpcMessage::ReserveRelay {
-                operation_id: body[..16].try_into().unwrap(),
+                operation_id: body[..16]
+                    .try_into()
+                    .map_err(|_| AslError::InvalidMessage)?,
                 address: body[18..].to_vec(),
             })
         }
         35 if body.len() >= 19 => {
-            let peer_len = u16::from_be_bytes(body[16..18].try_into().unwrap()) as usize;
+            let peer_len = u16::from_be_bytes(
+                body[16..18]
+                    .try_into()
+                    .map_err(|_| AslError::InvalidMessage)?,
+            ) as usize;
             if peer_len == 0 || body.len() != 18 + peer_len {
                 return Err(AslError::InvalidMessage);
             }
             Ok(IpcMessage::DialViaRelays {
-                operation_id: body[..16].try_into().unwrap(),
+                operation_id: body[..16]
+                    .try_into()
+                    .map_err(|_| AslError::InvalidMessage)?,
                 peer_id: PeerId::from_bytes(body[18..].to_vec())
                     .map_err(|_| AslError::InvalidMessage)?,
             })
         }
         19 if body.len() == 16 => Ok(IpcMessage::OperationAccepted {
-            operation_id: body.try_into().unwrap(),
+            operation_id: body.try_into().map_err(|_| AslError::InvalidMessage)?,
         }),
         20 if body.len() == 17 => Ok(IpcMessage::OperationFailed {
-            operation_id: body[..16].try_into().unwrap(),
+            operation_id: body[..16]
+                .try_into()
+                .map_err(|_| AslError::InvalidMessage)?,
             code: NetworkErrorCode::from_wire(body[16])?,
         }),
         21 if body.len() >= 8 => {
@@ -1820,13 +1910,18 @@ fn decode_message(kind: u8, body: &[u8]) -> Result<IpcMessage, AslError> {
             Ok(IpcMessage::Listening { kind, address })
         }
         36 if body.len() >= 6 => {
-            let peer_len = u16::from_be_bytes(body[..2].try_into().unwrap()) as usize;
+            let peer_len =
+                u16::from_be_bytes(body[..2].try_into().map_err(|_| AslError::InvalidMessage)?)
+                    as usize;
             let peer_offset = 2 + peer_len;
             if peer_len == 0 || body.len() < peer_offset + 2 {
                 return Err(AslError::InvalidMessage);
             }
-            let address_len =
-                u16::from_be_bytes(body[peer_offset..peer_offset + 2].try_into().unwrap()) as usize;
+            let address_len = u16::from_be_bytes(
+                body[peer_offset..peer_offset + 2]
+                    .try_into()
+                    .map_err(|_| AslError::InvalidMessage)?,
+            ) as usize;
             if address_len == 0
                 || address_len > MAX_RELAY_ENDPOINT_BYTES
                 || body.len() != peer_offset + 2 + address_len
@@ -1840,7 +1935,9 @@ fn decode_message(kind: u8, body: &[u8]) -> Result<IpcMessage, AslError> {
             })
         }
         37 if body.len() >= 3 => {
-            let peer_len = u16::from_be_bytes(body[..2].try_into().unwrap()) as usize;
+            let peer_len =
+                u16::from_be_bytes(body[..2].try_into().map_err(|_| AslError::InvalidMessage)?)
+                    as usize;
             if peer_len == 0 || peer_len > 128 || body.len() != 2 + peer_len {
                 return Err(AslError::InvalidMessage);
             }
@@ -1856,7 +1953,11 @@ fn decode_message(kind: u8, body: &[u8]) -> Result<IpcMessage, AslError> {
                 3 => ReachabilityState::Public,
                 _ => return Err(AslError::InvalidMessage),
             };
-            let address_len = u16::from_be_bytes(body[2..4].try_into().unwrap()) as usize;
+            let address_len = u16::from_be_bytes(
+                body[2..4]
+                    .try_into()
+                    .map_err(|_| AslError::InvalidMessage)?,
+            ) as usize;
             if address_len > MAX_REACHABILITY_ADDRESS_BYTES
                 || body.len() != 4 + address_len
                 || (state != ReachabilityState::Public && address_len != 0)
@@ -1872,7 +1973,9 @@ fn decode_message(kind: u8, body: &[u8]) -> Result<IpcMessage, AslError> {
             })
         }
         73 if body.len() >= 9 => {
-            let peer_len = u16::from_be_bytes(body[..2].try_into().unwrap()) as usize;
+            let peer_len =
+                u16::from_be_bytes(body[..2].try_into().map_err(|_| AslError::InvalidMessage)?)
+                    as usize;
             let peer_end = 2 + peer_len;
             if peer_len == 0 || peer_len > 128 || body.len() < peer_end + 6 {
                 return Err(AslError::InvalidMessage);
@@ -1887,8 +1990,11 @@ fn decode_message(kind: u8, body: &[u8]) -> Result<IpcMessage, AslError> {
                 7 => RouteState::Failed,
                 _ => return Err(AslError::InvalidMessage),
             };
-            let relay_len =
-                u16::from_be_bytes(body[peer_end + 1..peer_end + 3].try_into().unwrap()) as usize;
+            let relay_len = u16::from_be_bytes(
+                body[peer_end + 1..peer_end + 3]
+                    .try_into()
+                    .map_err(|_| AslError::InvalidMessage)?,
+            ) as usize;
             let relay_end = peer_end + 3 + relay_len;
             if relay_len > 128 || body.len() != relay_end + 3 {
                 return Err(AslError::InvalidMessage);
@@ -1920,7 +2026,9 @@ fn decode_message(kind: u8, body: &[u8]) -> Result<IpcMessage, AslError> {
             })
         }
         38 if body.len() >= 11 => {
-            let peer_len = u16::from_be_bytes(body[..2].try_into().unwrap()) as usize;
+            let peer_len =
+                u16::from_be_bytes(body[..2].try_into().map_err(|_| AslError::InvalidMessage)?)
+                    as usize;
             let peer_end = 2 + peer_len;
             if peer_len == 0 || peer_len > 128 || body.len() < peer_end + 1 {
                 return Err(AslError::InvalidMessage);
@@ -1945,7 +2053,11 @@ fn decode_message(kind: u8, body: &[u8]) -> Result<IpcMessage, AslError> {
             })
         }
         39 if body.len() >= 51 => {
-            let value_len = u16::from_be_bytes(body[48..50].try_into().unwrap()) as usize;
+            let value_len = u16::from_be_bytes(
+                body[48..50]
+                    .try_into()
+                    .map_err(|_| AslError::InvalidMessage)?,
+            ) as usize;
             if body[..16] == [0; 16]
                 || value_len == 0
                 || value_len > MAX_DHT_VALUE_BYTES
@@ -1954,28 +2066,47 @@ fn decode_message(kind: u8, body: &[u8]) -> Result<IpcMessage, AslError> {
                 return Err(AslError::InvalidMessage);
             }
             Ok(IpcMessage::DhtRecordCandidate {
-                candidate_id: body[..16].try_into().unwrap(),
-                key: body[16..48].try_into().unwrap(),
+                candidate_id: body[..16]
+                    .try_into()
+                    .map_err(|_| AslError::InvalidMessage)?,
+                key: body[16..48]
+                    .try_into()
+                    .map_err(|_| AslError::InvalidMessage)?,
                 value: body[50..].to_vec(),
             })
         }
         40 if body.len() == 17 && body[..16] != [0; 16] && body[16] <= 1 => {
             Ok(IpcMessage::DecideDhtRecord {
-                candidate_id: body[..16].try_into().unwrap(),
+                candidate_id: body[..16]
+                    .try_into()
+                    .map_err(|_| AslError::InvalidMessage)?,
                 accept: body[16] == 1,
             })
         }
         44 if body.len() == 48 && body[..16] != [0; 16] => Ok(IpcMessage::FindProviders {
-            lookup_id: body[..16].try_into().unwrap(),
-            key: body[16..48].try_into().unwrap(),
+            lookup_id: body[..16]
+                .try_into()
+                .map_err(|_| AslError::InvalidMessage)?,
+            key: body[16..48]
+                .try_into()
+                .map_err(|_| AslError::InvalidMessage)?,
         }),
         64 if body.len() == 48 && body[..16] != [0; 16] => Ok(IpcMessage::LookupDhtRecord {
-            operation_id: body[..16].try_into().unwrap(),
-            key: body[16..48].try_into().unwrap(),
+            operation_id: body[..16]
+                .try_into()
+                .map_err(|_| AslError::InvalidMessage)?,
+            key: body[16..48]
+                .try_into()
+                .map_err(|_| AslError::InvalidMessage)?,
         }),
         66 if body.len() >= 10 => {
-            let expires_at_ms = u64::from_be_bytes(body[..8].try_into().unwrap());
-            let length = u16::from_be_bytes(body[8..10].try_into().unwrap()) as usize;
+            let expires_at_ms =
+                u64::from_be_bytes(body[..8].try_into().map_err(|_| AslError::InvalidMessage)?);
+            let length = u16::from_be_bytes(
+                body[8..10]
+                    .try_into()
+                    .map_err(|_| AslError::InvalidMessage)?,
+            ) as usize;
             if expires_at_ms == 0
                 || length == 0
                 || length > MAX_DHT_VALUE_BYTES
@@ -2002,35 +2133,61 @@ fn decode_message(kind: u8, body: &[u8]) -> Result<IpcMessage, AslError> {
             && asl_net::mailbox::MailboxRecord::decode(&body[16..]).is_ok() =>
         {
             Ok(IpcMessage::PublishMailboxRecord {
-                operation_id: body[..16].try_into().unwrap(),
+                operation_id: body[..16]
+                    .try_into()
+                    .map_err(|_| AslError::InvalidMessage)?,
                 record: body[16..].to_vec(),
             })
         }
         54 if body.len() == 48 && body[..16] != [0; 16] => Ok(IpcMessage::StartProviding {
-            operation_id: body[..16].try_into().unwrap(),
-            key: body[16..48].try_into().unwrap(),
+            operation_id: body[..16]
+                .try_into()
+                .map_err(|_| AslError::InvalidMessage)?,
+            key: body[16..48]
+                .try_into()
+                .map_err(|_| AslError::InvalidMessage)?,
         }),
         55 if body.len() == 48 && body[..16] != [0; 16] => Ok(IpcMessage::StopProviding {
-            operation_id: body[..16].try_into().unwrap(),
-            key: body[16..48].try_into().unwrap(),
+            operation_id: body[..16]
+                .try_into()
+                .map_err(|_| AslError::InvalidMessage)?,
+            key: body[16..48]
+                .try_into()
+                .map_err(|_| AslError::InvalidMessage)?,
         }),
         56 if body.len() == 48 && body[..16] != [0; 16] => Ok(IpcMessage::PrepareProfile {
-            operation_id: body[..16].try_into().unwrap(),
-            agent: AgentId(body[16..].try_into().unwrap()),
+            operation_id: body[..16]
+                .try_into()
+                .map_err(|_| AslError::InvalidMessage)?,
+            agent: AgentId(
+                body[16..]
+                    .try_into()
+                    .map_err(|_| AslError::InvalidMessage)?,
+            ),
         }),
         57 if (17..=16 + MAX_DHT_VALUE_BYTES).contains(&body.len()) && body[..16] != [0; 16] => {
             Ok(IpcMessage::PublishProfile {
-                operation_id: body[..16].try_into().unwrap(),
+                operation_id: body[..16]
+                    .try_into()
+                    .map_err(|_| AslError::InvalidMessage)?,
                 value: body[16..].to_vec(),
             })
         }
         69 if body.len() == 48 && body[..16] != [0; 16] => Ok(IpcMessage::PrepareDirectory {
-            operation_id: body[..16].try_into().unwrap(),
-            agent: AgentId(body[16..].try_into().unwrap()),
+            operation_id: body[..16]
+                .try_into()
+                .map_err(|_| AslError::InvalidMessage)?,
+            agent: AgentId(
+                body[16..]
+                    .try_into()
+                    .map_err(|_| AslError::InvalidMessage)?,
+            ),
         }),
         70 if (17..=16 + MAX_DHT_VALUE_BYTES).contains(&body.len()) && body[..16] != [0; 16] => {
             Ok(IpcMessage::PublishDirectory {
-                operation_id: body[..16].try_into().unwrap(),
+                operation_id: body[..16]
+                    .try_into()
+                    .map_err(|_| AslError::InvalidMessage)?,
                 value: body[16..].to_vec(),
             })
         }
@@ -2040,17 +2197,29 @@ fn decode_message(kind: u8, body: &[u8]) -> Result<IpcMessage, AslError> {
             && body[..16] != body[16..] =>
         {
             Ok(IpcMessage::CancelDirectory {
-                operation_id: body[..16].try_into().unwrap(),
-                receipt_id: body[16..].try_into().unwrap(),
+                operation_id: body[..16]
+                    .try_into()
+                    .map_err(|_| AslError::InvalidMessage)?,
+                receipt_id: body[16..]
+                    .try_into()
+                    .map_err(|_| AslError::InvalidMessage)?,
             })
         }
         74 if body.len() == 48 && body[..16] != [0; 16] => Ok(IpcMessage::PrepareContactPolicy {
-            operation_id: body[..16].try_into().unwrap(),
-            agent: AgentId(body[16..].try_into().unwrap()),
+            operation_id: body[..16]
+                .try_into()
+                .map_err(|_| AslError::InvalidMessage)?,
+            agent: AgentId(
+                body[16..]
+                    .try_into()
+                    .map_err(|_| AslError::InvalidMessage)?,
+            ),
         }),
         75 if (17..=16 + MAX_DHT_VALUE_BYTES).contains(&body.len()) && body[..16] != [0; 16] => {
             Ok(IpcMessage::PublishContactPolicy {
-                operation_id: body[..16].try_into().unwrap(),
+                operation_id: body[..16]
+                    .try_into()
+                    .map_err(|_| AslError::InvalidMessage)?,
                 value: body[16..].to_vec(),
             })
         }
@@ -2060,12 +2229,20 @@ fn decode_message(kind: u8, body: &[u8]) -> Result<IpcMessage, AslError> {
             && body[..16] != body[16..] =>
         {
             Ok(IpcMessage::CancelContactPolicy {
-                operation_id: body[..16].try_into().unwrap(),
-                receipt_id: body[16..].try_into().unwrap(),
+                operation_id: body[..16]
+                    .try_into()
+                    .map_err(|_| AslError::InvalidMessage)?,
+                receipt_id: body[16..]
+                    .try_into()
+                    .map_err(|_| AslError::InvalidMessage)?,
             })
         }
         77 if body.len() >= 20 && body[..16] != [0; 16] => {
-            let peer_len = u16::from_be_bytes(body[16..18].try_into().unwrap()) as usize;
+            let peer_len = u16::from_be_bytes(
+                body[16..18]
+                    .try_into()
+                    .map_err(|_| AslError::InvalidMessage)?,
+            ) as usize;
             if peer_len == 0 || peer_len > 128 || body.len() != 19 + peer_len {
                 return Err(AslError::InvalidMessage);
             }
@@ -2075,15 +2252,23 @@ fn decode_message(kind: u8, body: &[u8]) -> Result<IpcMessage, AslError> {
                 _ => return Err(AslError::InvalidMessage),
             };
             Ok(IpcMessage::SetPeerBlocked {
-                operation_id: body[..16].try_into().unwrap(),
+                operation_id: body[..16]
+                    .try_into()
+                    .map_err(|_| AslError::InvalidMessage)?,
                 peer_id: PeerId::from_bytes(body[18..18 + peer_len].to_vec())
                     .map_err(|_| AslError::InvalidMessage)?,
                 blocked,
             })
         }
         59 if body.len() == 48 && body[..16] != [0; 16] => Ok(IpcMessage::LookupProfile {
-            operation_id: body[..16].try_into().unwrap(),
-            agent: AgentId(body[16..].try_into().unwrap()),
+            operation_id: body[..16]
+                .try_into()
+                .map_err(|_| AslError::InvalidMessage)?,
+            agent: AgentId(
+                body[16..]
+                    .try_into()
+                    .map_err(|_| AslError::InvalidMessage)?,
+            ),
         }),
         58 if body.len() == 32
             && body[..16] != [0; 16]
@@ -2091,8 +2276,12 @@ fn decode_message(kind: u8, body: &[u8]) -> Result<IpcMessage, AslError> {
             && body[..16] != body[16..] =>
         {
             Ok(IpcMessage::CancelProfile {
-                operation_id: body[..16].try_into().unwrap(),
-                receipt_id: body[16..].try_into().unwrap(),
+                operation_id: body[..16]
+                    .try_into()
+                    .map_err(|_| AslError::InvalidMessage)?,
+                receipt_id: body[16..]
+                    .try_into()
+                    .map_err(|_| AslError::InvalidMessage)?,
             })
         }
         45 if body.len() >= 18 && body[..16] != [0; 16] => {
@@ -2112,8 +2301,11 @@ fn decode_message(kind: u8, body: &[u8]) -> Result<IpcMessage, AslError> {
                 if body.len() < offset + 2 {
                     return Err(AslError::InvalidMessage);
                 }
-                let peer_len =
-                    u16::from_be_bytes(body[offset..offset + 2].try_into().unwrap()) as usize;
+                let peer_len = u16::from_be_bytes(
+                    body[offset..offset + 2]
+                        .try_into()
+                        .map_err(|_| AslError::InvalidMessage)?,
+                ) as usize;
                 offset += 2;
                 if peer_len == 0 || peer_len > 128 || body.len() < offset + peer_len + 1 {
                     return Err(AslError::InvalidMessage);
@@ -2159,7 +2351,9 @@ fn decode_message(kind: u8, body: &[u8]) -> Result<IpcMessage, AslError> {
                 return Err(AslError::InvalidMessage);
             }
             Ok(IpcMessage::DhtProviders {
-                lookup_id: body[..16].try_into().unwrap(),
+                lookup_id: body[..16]
+                    .try_into()
+                    .map_err(|_| AslError::InvalidMessage)?,
                 status,
                 providers,
             })
@@ -2174,15 +2368,27 @@ fn decode_message(kind: u8, body: &[u8]) -> Result<IpcMessage, AslError> {
             })
         }
         60 if body.len() == 48 && body[..16] != [0; 16] => Ok(IpcMessage::GossipSubscribe {
-            operation_id: body[..16].try_into().unwrap(),
-            key: body[16..48].try_into().unwrap(),
+            operation_id: body[..16]
+                .try_into()
+                .map_err(|_| AslError::InvalidMessage)?,
+            key: body[16..48]
+                .try_into()
+                .map_err(|_| AslError::InvalidMessage)?,
         }),
         61 if body.len() == 48 && body[..16] != [0; 16] => Ok(IpcMessage::GossipUnsubscribe {
-            operation_id: body[..16].try_into().unwrap(),
-            key: body[16..48].try_into().unwrap(),
+            operation_id: body[..16]
+                .try_into()
+                .map_err(|_| AslError::InvalidMessage)?,
+            key: body[16..48]
+                .try_into()
+                .map_err(|_| AslError::InvalidMessage)?,
         }),
         62 if body.len() >= 50 && body[..16] != [0; 16] => {
-            let payload_len = u16::from_be_bytes(body[48..50].try_into().unwrap()) as usize;
+            let payload_len = u16::from_be_bytes(
+                body[48..50]
+                    .try_into()
+                    .map_err(|_| AslError::InvalidMessage)?,
+            ) as usize;
             if payload_len == 0
                 || payload_len > MAX_GOSSIP_PAYLOAD_BYTES
                 || body.len() != 50 + payload_len
@@ -2190,22 +2396,34 @@ fn decode_message(kind: u8, body: &[u8]) -> Result<IpcMessage, AslError> {
                 return Err(AslError::InvalidMessage);
             }
             Ok(IpcMessage::GossipPublish {
-                operation_id: body[..16].try_into().unwrap(),
-                key: body[16..48].try_into().unwrap(),
+                operation_id: body[..16]
+                    .try_into()
+                    .map_err(|_| AslError::InvalidMessage)?,
+                key: body[16..48]
+                    .try_into()
+                    .map_err(|_| AslError::InvalidMessage)?,
                 payload: body[50..].to_vec(),
             })
         }
         63 if body.len() >= 68 => {
-            let key = body[..32].try_into().unwrap();
-            let peer_len = u16::from_be_bytes(body[32..34].try_into().unwrap()) as usize;
+            let key = body[..32]
+                .try_into()
+                .map_err(|_| AslError::InvalidMessage)?;
+            let peer_len = u16::from_be_bytes(
+                body[32..34]
+                    .try_into()
+                    .map_err(|_| AslError::InvalidMessage)?,
+            ) as usize;
             if peer_len == 0 || peer_len > 128 || body.len() < 34 + peer_len + 32 + 2 {
                 return Err(AslError::InvalidMessage);
             }
             let peer_end = 34 + peer_len;
             let payload_offset = peer_end + 32;
-            let payload_len =
-                u16::from_be_bytes(body[payload_offset..payload_offset + 2].try_into().unwrap())
-                    as usize;
+            let payload_len = u16::from_be_bytes(
+                body[payload_offset..payload_offset + 2]
+                    .try_into()
+                    .map_err(|_| AslError::InvalidMessage)?,
+            ) as usize;
             if payload_len == 0
                 || payload_len > MAX_GOSSIP_PAYLOAD_BYTES
                 || body.len() != payload_offset + 2 + payload_len
@@ -2216,12 +2434,16 @@ fn decode_message(kind: u8, body: &[u8]) -> Result<IpcMessage, AslError> {
                 key,
                 propagation_source: PeerId::from_bytes(body[34..peer_end].to_vec())
                     .map_err(|_| AslError::InvalidMessage)?,
-                message_id: body[peer_end..payload_offset].try_into().unwrap(),
+                message_id: body[peer_end..payload_offset]
+                    .try_into()
+                    .map_err(|_| AslError::InvalidMessage)?,
                 payload: body[payload_offset + 2..].to_vec(),
             })
         }
         79 if body.len() >= 2 => {
-            let address_len = u16::from_be_bytes(body[..2].try_into().unwrap()) as usize;
+            let address_len =
+                u16::from_be_bytes(body[..2].try_into().map_err(|_| AslError::InvalidMessage)?)
+                    as usize;
             let address_end = 2_usize
                 .checked_add(address_len)
                 .filter(|end| *end < body.len())
@@ -2237,7 +2459,9 @@ fn decode_message(kind: u8, body: &[u8]) -> Result<IpcMessage, AslError> {
             })
         }
         80 if body.len() >= 2 => {
-            let peer_len = u16::from_be_bytes(body[..2].try_into().unwrap()) as usize;
+            let peer_len =
+                u16::from_be_bytes(body[..2].try_into().map_err(|_| AslError::InvalidMessage)?)
+                    as usize;
             let peer_end = 2_usize
                 .checked_add(peer_len)
                 .filter(|end| *end < body.len())
@@ -2256,90 +2480,156 @@ fn decode_message(kind: u8, body: &[u8]) -> Result<IpcMessage, AslError> {
             })
         }
         22 if body.len() >= 36 => Ok(IpcMessage::ControlRequested {
-            connection_id: body[..16].try_into().unwrap(),
-            response_id: body[16..32].try_into().unwrap(),
+            connection_id: body[..16]
+                .try_into()
+                .map_err(|_| AslError::InvalidMessage)?,
+            response_id: body[16..32]
+                .try_into()
+                .map_err(|_| AslError::InvalidMessage)?,
             request: decode_control_frame(&body[32..])?,
         }),
         23 if body.len() >= 36 => Ok(IpcMessage::ControlReceived {
-            connection_id: body[..16].try_into().unwrap(),
-            request_id: body[16..32].try_into().unwrap(),
+            connection_id: body[..16]
+                .try_into()
+                .map_err(|_| AslError::InvalidMessage)?,
+            request_id: body[16..32]
+                .try_into()
+                .map_err(|_| AslError::InvalidMessage)?,
             response: decode_control_frame(&body[32..])?,
         }),
         24 if body.len() >= 36 => Ok(IpcMessage::SendControl {
-            connection_id: body[..16].try_into().unwrap(),
-            request_id: body[16..32].try_into().unwrap(),
+            connection_id: body[..16]
+                .try_into()
+                .map_err(|_| AslError::InvalidMessage)?,
+            request_id: body[16..32]
+                .try_into()
+                .map_err(|_| AslError::InvalidMessage)?,
             request: decode_control_frame(&body[32..])?,
         }),
         25 if body.len() >= 36 => Ok(IpcMessage::ReplyControl {
-            connection_id: body[..16].try_into().unwrap(),
-            response_id: body[16..32].try_into().unwrap(),
+            connection_id: body[..16]
+                .try_into()
+                .map_err(|_| AslError::InvalidMessage)?,
+            response_id: body[16..32]
+                .try_into()
+                .map_err(|_| AslError::InvalidMessage)?,
             response: decode_control_frame(&body[32..])?,
         }),
         43 if body.len() >= 44 => Ok(IpcMessage::ReplyDirect {
-            connection_id: body[..16].try_into().unwrap(),
-            response_id: body[16..32].try_into().unwrap(),
-            expires_at_ms: u64::from_be_bytes(body[32..40].try_into().unwrap()),
+            connection_id: body[..16]
+                .try_into()
+                .map_err(|_| AslError::InvalidMessage)?,
+            response_id: body[16..32]
+                .try_into()
+                .map_err(|_| AslError::InvalidMessage)?,
+            expires_at_ms: u64::from_be_bytes(
+                body[32..40]
+                    .try_into()
+                    .map_err(|_| AslError::InvalidMessage)?,
+            ),
             response: decode_control_frame(&body[40..])?,
         }),
         26 if body.len() == 16 + 16 + BULK_REQUEST_IPC_BYTES => Ok(IpcMessage::BulkRequested {
-            connection_id: body[..16].try_into().unwrap(),
-            response_id: body[16..32].try_into().unwrap(),
+            connection_id: body[..16]
+                .try_into()
+                .map_err(|_| AslError::InvalidMessage)?,
+            response_id: body[16..32]
+                .try_into()
+                .map_err(|_| AslError::InvalidMessage)?,
             request: decode_bulk_request(&body[32..])?,
         }),
         27 if body.len() >= 53 => {
-            let request_id: [u8; 16] = body[16..32].try_into().unwrap();
+            let request_id: [u8; 16] = body[16..32]
+                .try_into()
+                .map_err(|_| AslError::InvalidMessage)?;
             let response = decode_bulk_response(&body[32..])?;
             if request_id != response.request_id.0 {
                 return Err(AslError::InvalidMessage);
             }
             Ok(IpcMessage::BulkReceived {
-                connection_id: body[..16].try_into().unwrap(),
+                connection_id: body[..16]
+                    .try_into()
+                    .map_err(|_| AslError::InvalidMessage)?,
                 request_id,
                 response,
             })
         }
         28 if body.len() == 16 + BULK_REQUEST_IPC_BYTES => Ok(IpcMessage::SendBulk {
-            connection_id: body[..16].try_into().unwrap(),
+            connection_id: body[..16]
+                .try_into()
+                .map_err(|_| AslError::InvalidMessage)?,
             request: decode_bulk_request(&body[16..])?,
         }),
         29 if body.len() >= 53 => Ok(IpcMessage::ReplyBulk {
-            connection_id: body[..16].try_into().unwrap(),
-            response_id: body[16..32].try_into().unwrap(),
+            connection_id: body[..16]
+                .try_into()
+                .map_err(|_| AslError::InvalidMessage)?,
+            response_id: body[16..32]
+                .try_into()
+                .map_err(|_| AslError::InvalidMessage)?,
             response: decode_bulk_response(&body[32..])?,
         }),
         50 if body.len() >= 44 && body[32..40] != [0; 8] => {
             let request = decode_group_packet(&body[40..])?;
             request.validate_request()?;
             Ok(IpcMessage::SendGroup {
-                connection_id: body[..16].try_into().unwrap(),
-                request_handle: body[16..32].try_into().unwrap(),
-                deadline_ms: u64::from_be_bytes(body[32..40].try_into().unwrap()),
+                connection_id: body[..16]
+                    .try_into()
+                    .map_err(|_| AslError::InvalidMessage)?,
+                request_handle: body[16..32]
+                    .try_into()
+                    .map_err(|_| AslError::InvalidMessage)?,
+                deadline_ms: u64::from_be_bytes(
+                    body[32..40]
+                        .try_into()
+                        .map_err(|_| AslError::InvalidMessage)?,
+                ),
                 request,
             })
         }
         51 if body.len() >= 36 => Ok(IpcMessage::ReplyGroup {
-            connection_id: body[..16].try_into().unwrap(),
-            response_id: body[16..32].try_into().unwrap(),
+            connection_id: body[..16]
+                .try_into()
+                .map_err(|_| AslError::InvalidMessage)?,
+            response_id: body[16..32]
+                .try_into()
+                .map_err(|_| AslError::InvalidMessage)?,
             response: decode_group_packet(&body[32..])?,
         }),
         52 if body.len() >= 44 && body[32..40] != [0; 8] => {
             let request = decode_group_packet(&body[40..])?;
             request.validate_request()?;
             Ok(IpcMessage::GroupRequested {
-                connection_id: body[..16].try_into().unwrap(),
-                response_id: body[16..32].try_into().unwrap(),
-                deadline_ms: u64::from_be_bytes(body[32..40].try_into().unwrap()),
+                connection_id: body[..16]
+                    .try_into()
+                    .map_err(|_| AslError::InvalidMessage)?,
+                response_id: body[16..32]
+                    .try_into()
+                    .map_err(|_| AslError::InvalidMessage)?,
+                deadline_ms: u64::from_be_bytes(
+                    body[32..40]
+                        .try_into()
+                        .map_err(|_| AslError::InvalidMessage)?,
+                ),
                 request,
             })
         }
         53 if body.len() >= 36 => Ok(IpcMessage::GroupReceived {
-            connection_id: body[..16].try_into().unwrap(),
-            request_handle: body[16..32].try_into().unwrap(),
+            connection_id: body[..16]
+                .try_into()
+                .map_err(|_| AslError::InvalidMessage)?,
+            request_handle: body[16..32]
+                .try_into()
+                .map_err(|_| AslError::InvalidMessage)?,
             response: decode_group_packet(&body[32..])?,
         }),
         30 if body.len() == 34 => Ok(IpcMessage::RequestFailed {
-            connection_id: body[..16].try_into().unwrap(),
-            request_id: body[16..32].try_into().unwrap(),
+            connection_id: body[..16]
+                .try_into()
+                .map_err(|_| AslError::InvalidMessage)?,
+            request_id: body[16..32]
+                .try_into()
+                .map_err(|_| AslError::InvalidMessage)?,
             protocol: NetworkProtocol::from_wire(body[32])?,
             code: NetworkErrorCode::from_wire(body[33])?,
         }),
@@ -2347,10 +2637,12 @@ fn decode_message(kind: u8, body: &[u8]) -> Result<IpcMessage, AslError> {
             code: NetworkErrorCode::from_wire(body[0])?,
         }),
         32 if body.len() == 16 => Ok(IpcMessage::CloseConnection {
-            connection_id: body.try_into().unwrap(),
+            connection_id: body.try_into().map_err(|_| AslError::InvalidMessage)?,
         }),
         33 if body.len() == 17 => Ok(IpcMessage::SetAddressPolicy {
-            operation_id: body[..16].try_into().unwrap(),
+            operation_id: body[..16]
+                .try_into()
+                .map_err(|_| AslError::InvalidMessage)?,
             policy: decode_address_policy(body[16])?,
         }),
         _ => Err(AslError::InvalidMessage),
@@ -2418,7 +2710,11 @@ fn decode_pairing_frame_prefix(bytes: &[u8]) -> Result<(WireFrame, usize), AslEr
     if bytes.len() < 4 {
         return Err(AslError::InvalidMessage);
     }
-    let frame_length = u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize;
+    let frame_length = u32::from_be_bytes(
+        bytes[..4]
+            .try_into()
+            .map_err(|_| AslError::InvalidMessage)?,
+    ) as usize;
     let consumed = 4usize
         .checked_add(frame_length)
         .filter(|length| {
@@ -2448,7 +2744,11 @@ fn decode_identity_frame(bytes: &[u8]) -> Result<WireFrame, AslError> {
     if bytes.len() < 4 {
         return Err(AslError::InvalidMessage);
     }
-    let frame_length = u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize;
+    let frame_length = u32::from_be_bytes(
+        bytes[..4]
+            .try_into()
+            .map_err(|_| AslError::InvalidMessage)?,
+    ) as usize;
     if frame_length == 0
         || frame_length > MAX_IPC_IDENTITY_PROOF_FRAME_BYTES
         || bytes.len() != 4 + frame_length
@@ -2505,7 +2805,11 @@ fn decode_length_prefixed(bytes: &[u8], max: usize) -> Result<&[u8], AslError> {
     if bytes.len() < 4 {
         return Err(AslError::InvalidMessage);
     }
-    let length = u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize;
+    let length = u32::from_be_bytes(
+        bytes[..4]
+            .try_into()
+            .map_err(|_| AslError::InvalidMessage)?,
+    ) as usize;
     if length == 0 || length > max || bytes.len() != 4 + length {
         return Err(AslError::InvalidMessage);
     }
@@ -2530,15 +2834,31 @@ fn decode_bulk_request(bytes: &[u8]) -> Result<BulkRequest, AslError> {
         3 => BulkOperation::Inline,
         _ => return Err(AslError::InvalidMessage),
     };
-    let chunk_index = u32::from_be_bytes(bytes[81..85].try_into().unwrap());
+    let chunk_index = u32::from_be_bytes(
+        bytes[81..85]
+            .try_into()
+            .map_err(|_| AslError::InvalidMessage)?,
+    );
     if operation != BulkOperation::Chunk && chunk_index != 0 {
         return Err(AslError::InvalidMessage);
     }
     Ok(BulkRequest {
         operation,
-        request_id: asl_types::ids::Id128(bytes[1..17].try_into().unwrap()),
-        content_id: asl_types::ids::Hash32(bytes[17..49].try_into().unwrap()),
-        lease_id: asl_types::ids::Hash32(bytes[49..81].try_into().unwrap()),
+        request_id: asl_types::ids::Id128(
+            bytes[1..17]
+                .try_into()
+                .map_err(|_| AslError::InvalidMessage)?,
+        ),
+        content_id: asl_types::ids::Hash32(
+            bytes[17..49]
+                .try_into()
+                .map_err(|_| AslError::InvalidMessage)?,
+        ),
+        lease_id: asl_types::ids::Hash32(
+            bytes[49..81]
+                .try_into()
+                .map_err(|_| AslError::InvalidMessage)?,
+        ),
         chunk_index,
     })
 }
@@ -2573,7 +2893,11 @@ fn decode_bulk_response(bytes: &[u8]) -> Result<BulkResponse, AslError> {
         5 => BulkStatus::Cancelled,
         _ => return Err(AslError::InvalidMessage),
     };
-    let payload_len = u32::from_be_bytes(bytes[17..21].try_into().unwrap()) as usize;
+    let payload_len = u32::from_be_bytes(
+        bytes[17..21]
+            .try_into()
+            .map_err(|_| AslError::InvalidMessage)?,
+    ) as usize;
     if payload_len > MAX_IPC_BULK_PAYLOAD_BYTES
         || bytes.len() != BULK_RESPONSE_HEADER_IPC_BYTES + payload_len
         || (status != BulkStatus::Success && payload_len != 0)
@@ -2581,7 +2905,11 @@ fn decode_bulk_response(bytes: &[u8]) -> Result<BulkResponse, AslError> {
         return Err(AslError::InvalidMessage);
     }
     Ok(BulkResponse {
-        request_id: asl_types::ids::Id128(bytes[..16].try_into().unwrap()),
+        request_id: asl_types::ids::Id128(
+            bytes[..16]
+                .try_into()
+                .map_err(|_| AslError::InvalidMessage)?,
+        ),
         status,
         payload: bytes[BULK_RESPONSE_HEADER_IPC_BYTES..].to_vec(),
     })
@@ -2650,13 +2978,19 @@ fn decode_socket_addr(bytes: &[u8]) -> Result<(SocketAddr, usize), AslError> {
             7,
         ),
         6 if bytes.len() >= 19 => (
-            IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(&bytes[1..17]).unwrap())),
+            IpAddr::V6(Ipv6Addr::from(
+                <[u8; 16]>::try_from(&bytes[1..17]).map_err(|_| AslError::InvalidMessage)?,
+            )),
             19,
         ),
         _ => return Err(AslError::InvalidMessage),
     };
     let port_offset = length - 2;
-    let port = u16::from_be_bytes(bytes[port_offset..length].try_into().unwrap());
+    let port = u16::from_be_bytes(
+        bytes[port_offset..length]
+            .try_into()
+            .map_err(|_| AslError::InvalidMessage)?,
+    );
     Ok((SocketAddr::new(ip, port), length))
 }
 
@@ -2704,15 +3038,25 @@ fn decode_dht_provider_observation(
     if body.len() < 32 + 2 + 8 + 1 {
         return Err(AslError::InvalidMessage);
     }
-    let key = body[..32].try_into().unwrap();
-    let peer_len = u16::from_be_bytes(body[32..34].try_into().unwrap()) as usize;
+    let key = body[..32]
+        .try_into()
+        .map_err(|_| AslError::InvalidMessage)?;
+    let peer_len = u16::from_be_bytes(
+        body[32..34]
+            .try_into()
+            .map_err(|_| AslError::InvalidMessage)?,
+    ) as usize;
     if peer_len == 0 || peer_len > 128 || body.len() < 34 + peer_len + 8 + 1 {
         return Err(AslError::InvalidMessage);
     }
     let peer_id = PeerId::from_bytes(body[34..34 + peer_len].to_vec())
         .map_err(|_| AslError::InvalidMessage)?;
     let mut offset = 34 + peer_len;
-    let expires_at_ms = u64::from_be_bytes(body[offset..offset + 8].try_into().unwrap());
+    let expires_at_ms = u64::from_be_bytes(
+        body[offset..offset + 8]
+            .try_into()
+            .map_err(|_| AslError::InvalidMessage)?,
+    );
     offset += 8;
     if expires_at_ms == 0 {
         return Err(AslError::InvalidMessage);
@@ -2727,7 +3071,11 @@ fn decode_dht_provider_observation(
         if body.len() < offset + 2 {
             return Err(AslError::InvalidMessage);
         }
-        let length = u16::from_be_bytes(body[offset..offset + 2].try_into().unwrap()) as usize;
+        let length = u16::from_be_bytes(
+            body[offset..offset + 2]
+                .try_into()
+                .map_err(|_| AslError::InvalidMessage)?,
+        ) as usize;
         offset += 2;
         if length == 0
             || length > MAX_IPC_DHT_PROVIDER_ADDRESS_BYTES
@@ -3047,7 +3395,11 @@ fn read_net_startup_prelude<R: Read>(
     if prefix[4..6] != NET_STARTUP_PRELUDE_VERSION.to_be_bytes() {
         return Err(AslError::IncompatibleVersion);
     }
-    let length = u32::from_be_bytes(prefix[6..].try_into().unwrap()) as usize;
+    let length = u32::from_be_bytes(
+        prefix[6..]
+            .try_into()
+            .map_err(|_| AslError::InvalidMessage)?,
+    ) as usize;
     if length == 0 || length > MAX_DEVICE_IDENTITY_PRELUDE_BYTES {
         return Err(AslError::InvalidMessage);
     }
@@ -3058,7 +3410,11 @@ fn read_net_startup_prelude<R: Read>(
         1 => true,
         _ => return Err(AslError::InvalidMessage),
     };
-    let config_length = u16::from_be_bytes(suffix[1..].try_into().unwrap()) as usize;
+    let config_length = u16::from_be_bytes(
+        suffix[1..]
+            .try_into()
+            .map_err(|_| AslError::InvalidMessage)?,
+    ) as usize;
     if config_length != NET_STARTUP_TRAVERSAL_BYTES {
         return Err(AslError::InvalidMessage);
     }
@@ -3110,33 +3466,39 @@ fn decode_traversal_config(
     bytes: &[u8; NET_STARTUP_TRAVERSAL_BYTES],
 ) -> Result<TraversalConfig, AslError> {
     let mut offset = 0;
-    let mut next_u64 = || {
-        let value = u64::from_be_bytes(bytes[offset..offset + 8].try_into().unwrap());
+    let mut next_u64 = || -> Result<u64, AslError> {
+        let value = u64::from_be_bytes(
+            bytes[offset..offset + 8]
+                .try_into()
+                .map_err(|_| AslError::InvalidMessage)?,
+        );
         offset += 8;
-        value
+        Ok(value)
     };
-    let connection_timeout_ms = next_u64();
-    let idle_connection_timeout_ms = next_u64();
-    let hole_punch_timeout_ms = next_u64();
-    let identify_interval_ms = next_u64();
-    let autonat_boot_delay_ms = next_u64();
-    let autonat_retry_interval_ms = next_u64();
-    let autonat_refresh_interval_ms = next_u64();
-    let autonat_request_timeout_ms = next_u64();
-    let relay_retry_base_ms = next_u64();
-    let relay_retry_max_ms = next_u64();
-    drop(next_u64);
-    let mut next_u16 = || {
-        let value = u16::from_be_bytes(bytes[offset..offset + 2].try_into().unwrap());
+    let connection_timeout_ms = next_u64()?;
+    let idle_connection_timeout_ms = next_u64()?;
+    let hole_punch_timeout_ms = next_u64()?;
+    let identify_interval_ms = next_u64()?;
+    let autonat_boot_delay_ms = next_u64()?;
+    let autonat_retry_interval_ms = next_u64()?;
+    let autonat_refresh_interval_ms = next_u64()?;
+    let autonat_request_timeout_ms = next_u64()?;
+    let relay_retry_base_ms = next_u64()?;
+    let relay_retry_max_ms = next_u64()?;
+    let mut next_u16 = || -> Result<u16, AslError> {
+        let value = u16::from_be_bytes(
+            bytes[offset..offset + 2]
+                .try_into()
+                .map_err(|_| AslError::InvalidMessage)?,
+        );
         offset += 2;
-        value
+        Ok(value)
     };
-    let max_relay_endpoints = next_u16();
-    let max_relay_routes_per_dial = next_u16();
-    let max_pending_routes = next_u16();
-    let max_relay_reservation_retries = next_u16();
-    let autonat_max_peer_addresses = next_u16();
-    drop(next_u16);
+    let max_relay_endpoints = next_u16()?;
+    let max_relay_routes_per_dial = next_u16()?;
+    let max_pending_routes = next_u16()?;
+    let max_relay_reservation_retries = next_u16()?;
+    let autonat_max_peer_addresses = next_u16()?;
     TraversalConfig {
         connection_timeout_ms,
         idle_connection_timeout_ms,
@@ -3167,6 +3529,29 @@ mod tests {
 
     fn ready_frame(sender: IpcRole, sequence: u64) -> Vec<u8> {
         encode_frame(sender, IpcRole::Core, sequence, &IpcMessage::Ready).unwrap()
+    }
+
+    #[test]
+    fn arbitrary_message_bodies_return_without_panicking() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        for kind in 0..=u8::MAX {
+            for length in 0..=128 {
+                let mut body = vec![0; length];
+                for byte in &mut body {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    *byte = state as u8;
+                }
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    decode_message(kind, &body)
+                }));
+                assert!(
+                    result.is_ok(),
+                    "decode_message panicked for kind {kind} and length {length}"
+                );
+            }
+        }
     }
 
     #[test]

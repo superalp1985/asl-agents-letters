@@ -180,7 +180,10 @@ pub struct ReconcileHints(Arc<Mailbox>);
 impl ReconcileHints {
     /// Use only for a resource key already mapped locally by the broker.
     pub fn changed(&self, key: ResourceKey) {
-        let mut pending = self.0.state.lock().unwrap();
+        let mut pending = match self.0.state.lock() {
+            Ok(pending) => pending,
+            Err(poisoned) => poisoned.into_inner(),
+        };
         if pending.rescan || pending.keys.contains(&key) {
             return;
         }
@@ -194,7 +197,10 @@ impl ReconcileHints {
 
     /// Use for lost, ambiguous, unmapped or overflowed filesystem notifications.
     pub fn rescan(&self) {
-        let mut pending = self.0.state.lock().unwrap();
+        let mut pending = match self.0.state.lock() {
+            Ok(pending) => pending,
+            Err(poisoned) => poisoned.into_inner(),
+        };
         if !pending.rescan {
             pending.request_scan();
             self.0.wake.notify_one();
@@ -327,7 +333,10 @@ impl ReconcileDriver {
             return;
         }
         let mailbox = &self.hints.0;
-        let pending = mailbox.state.lock().unwrap();
+        let pending = match mailbox.state.lock() {
+            Ok(pending) => pending,
+            Err(poisoned) => poisoned.into_inner(),
+        };
         let timeout = RECONCILE_INTERVAL.saturating_sub(self.last_tick.elapsed());
         #[cfg(windows)]
         let timeout = if self.watches.is_empty() {
@@ -335,12 +344,10 @@ impl ReconcileDriver {
         } else {
             timeout.min(WATCH_INTERVAL.saturating_sub(self.last_sample.elapsed()))
         };
-        drop(
-            mailbox
-                .wake
-                .wait_timeout_while(pending, timeout, |p| !p.rescan && p.keys.is_empty())
-                .unwrap(),
-        );
+        let _ = mailbox
+            .wake
+            .wait_timeout_while(pending, timeout, |p| !p.rescan && p.keys.is_empty())
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
     }
 
     /// Run at most one targeted check and one bounded DB page. Use monotonic
@@ -354,7 +361,10 @@ impl ReconcileDriver {
         #[cfg(windows)]
         self.sample_watches(now);
         let (start, key) = {
-            let mut pending = self.hints.0.state.lock().unwrap();
+            let mut pending = match self.hints.0.state.lock() {
+                Ok(pending) => pending,
+                Err(poisoned) => poisoned.into_inner(),
+            };
             if now.saturating_duration_since(self.last_tick) >= RECONCILE_INTERVAL {
                 self.last_tick = now;
                 pending.request_scan();

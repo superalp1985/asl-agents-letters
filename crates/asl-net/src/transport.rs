@@ -575,8 +575,7 @@ pub struct LocalTransport {
     mainline_dht: Option<AsyncDht>,
     mainline_events_tx: tokio::sync::mpsc::Sender<MainlineEvent>,
     mainline_events_rx: tokio::sync::mpsc::Receiver<MainlineEvent>,
-    mainline_announcement_tasks:
-        HashMap<([u8; 32], TransportKind), tokio::task::JoinHandle<()>>,
+    mainline_announcement_tasks: HashMap<([u8; 32], TransportKind), tokio::task::JoinHandle<()>>,
     mainline_provided_keys: HashSet<[u8; 32]>,
     mainline_listen_ports: HashMap<TransportKind, u16>,
     mainline_public_listen_ports: HashMap<TransportKind, u16>,
@@ -818,9 +817,7 @@ impl LocalTransport {
         if addresses.is_empty() {
             return Err(io::ErrorKind::AddrNotAvailable.into());
         }
-        let has_public_interface = addresses
-            .iter()
-            .any(|address| is_public_ipv4(address.ip()));
+        let has_public_interface = addresses.iter().any(|address| is_public_ipv4(address.ip()));
         self.reserve_listener_capacity(addresses.len())?;
         require_runtime()?;
 
@@ -883,11 +880,7 @@ impl LocalTransport {
         self.mainline_dht.clone()
     }
 
-    fn ensure_router_port_mapping(
-        &mut self,
-        kind: TransportKind,
-        port: u16,
-    ) -> io::Result<()> {
+    fn ensure_router_port_mapping(&mut self, kind: TransportKind, port: u16) -> io::Result<()> {
         if !matches!(
             self.address_policy,
             AddressPolicy::Hybrid | AddressPolicy::InternetOnly
@@ -995,10 +988,7 @@ impl LocalTransport {
             Some(mapping)
                 if classify_ip(IpAddr::V4(*mapping.external.ip())) == AddressClass::Public =>
             {
-                Some(socket_endpoint(
-                    kind,
-                    SocketAddr::V4(mapping.external),
-                )?)
+                Some(socket_endpoint(kind, SocketAddr::V4(mapping.external))?)
             }
             _ => None,
         };
@@ -1109,7 +1099,12 @@ impl LocalTransport {
             .collect::<Vec<_>>();
         for (kind, port) in listeners {
             self.announce_mainline_peer(public_key, kind, port);
-            for key in self.mainline_provided_keys.iter().copied().collect::<Vec<_>>() {
+            for key in self
+                .mainline_provided_keys
+                .iter()
+                .copied()
+                .collect::<Vec<_>>()
+            {
                 self.announce_mainline_peer(key, kind, port);
             }
         }
@@ -1566,7 +1561,10 @@ impl LocalTransport {
             self.mainline_candidate_retry_at
                 .retain(|_, expires| *expires > now);
             self.advance_due_routes(now)?;
-            if self.mainline_global_query_at.is_some_and(|deadline| deadline <= now) {
+            if self
+                .mainline_global_query_at
+                .is_some_and(|deadline| deadline <= now)
+            {
                 self.mainline_global_query_at = Some(now + MAINLINE_GLOBAL_QUERY_INTERVAL);
                 if !self.mainline_listen_ports.is_empty() {
                     self.query_mainline_peers(mainline_global_peer_key());
@@ -1635,8 +1633,7 @@ impl LocalTransport {
                     ..
                 } => {
                     if let Some((kind, address)) = self.mainline_dials.remove(&connection_id) {
-                        self.discovery_candidates
-                            .insert((peer_id, kind, address));
+                        self.discovery_candidates.insert((peer_id, kind, address));
                     }
                     if self.blocked_peers.contains(&peer_id) {
                         let _ = self.swarm.disconnect_peer_id(peer_id);
@@ -2701,7 +2698,9 @@ impl LocalTransport {
                 {
                     return Ok(None);
                 }
-                let key: [u8; 32] = record.key.as_ref().try_into().unwrap();
+                let Some(key) = dht_record_key(&record.key) else {
+                    return Ok(None);
+                };
                 let provider = record.provider;
                 let mut addresses = Vec::new();
                 for address in record.addresses {
@@ -2764,7 +2763,9 @@ impl LocalTransport {
             return Ok(None);
         }
 
-        let key: [u8; 32] = record.key.as_ref().try_into().unwrap();
+        let Some(key) = dht_record_key(&record.key) else {
+            return Ok(None);
+        };
         let mut candidate_id = [0; 16];
         for _ in 0..8 {
             SysRng
@@ -2936,6 +2937,10 @@ fn require_runtime() -> io::Result<()> {
 
 fn device_peer(peer: libp2p::PeerId) -> io::Result<PeerId> {
     PeerId::from_bytes(peer.to_bytes()).map_err(|_| io::ErrorKind::InvalidData.into())
+}
+
+fn dht_record_key(key: &RecordKey) -> Option<[u8; 32]> {
+    key.as_ref().try_into().ok()
 }
 
 fn dial_error(error: DialError) -> io::Error {
@@ -3329,6 +3334,12 @@ mod tests {
             SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 1).into(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn malformed_dht_record_key_is_rejected_without_panicking() {
+        assert_eq!(dht_record_key(&RecordKey::new(&[0; 31])), None);
+        assert_eq!(dht_record_key(&RecordKey::new(&[0; 32])), Some([0; 32]));
     }
 
     #[test]
