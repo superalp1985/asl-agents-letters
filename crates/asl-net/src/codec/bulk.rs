@@ -129,16 +129,32 @@ impl Codec for BulkCodec {
             return Err(io::ErrorKind::InvalidData.into());
         }
         let operation = BulkOperation::from_code(bytes[6])?;
-        let chunk_index = u32::from_be_bytes(bytes[87..91].try_into().unwrap());
+        let chunk_index = u32::from_be_bytes(
+            bytes[87..91]
+                .try_into()
+                .map_err(|_| io::ErrorKind::InvalidData)?,
+        );
         if !operation.permits_index(chunk_index) {
             return Err(io::ErrorKind::InvalidData.into());
         }
         require_eof(io).await?;
         Ok(BulkRequest {
             operation,
-            request_id: Id128(bytes[7..23].try_into().unwrap()),
-            content_id: Hash32(bytes[23..55].try_into().unwrap()),
-            lease_id: Hash32(bytes[55..87].try_into().unwrap()),
+            request_id: Id128(
+                bytes[7..23]
+                    .try_into()
+                    .map_err(|_| io::ErrorKind::InvalidData)?,
+            ),
+            content_id: Hash32(
+                bytes[23..55]
+                    .try_into()
+                    .map_err(|_| io::ErrorKind::InvalidData)?,
+            ),
+            lease_id: Hash32(
+                bytes[55..87]
+                    .try_into()
+                    .map_err(|_| io::ErrorKind::InvalidData)?,
+            ),
             chunk_index,
         })
     }
@@ -164,7 +180,11 @@ impl Codec for BulkCodec {
             return Err(io::ErrorKind::InvalidData.into());
         }
         let status = BulkStatus::from_code(header[22])?;
-        let payload_length = u32::from_be_bytes(header[23..27].try_into().unwrap()) as usize;
+        let payload_length = u32::from_be_bytes(
+            header[23..27]
+                .try_into()
+                .map_err(|_| io::ErrorKind::InvalidData)?,
+        ) as usize;
         if payload_length != length - RESPONSE_HEADER_BYTES
             || !status.permits_length(payload_length)
         {
@@ -174,7 +194,11 @@ impl Codec for BulkCodec {
         io.read_exact(&mut payload).await?;
         require_eof(io).await?;
         Ok(BulkResponse {
-            request_id: Id128(header[6..22].try_into().unwrap()),
+            request_id: Id128(
+                header[6..22]
+                    .try_into()
+                    .map_err(|_| io::ErrorKind::InvalidData)?,
+            ),
             status,
             payload,
         })

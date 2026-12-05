@@ -4,6 +4,18 @@ pub mod linux;
 #[cfg(windows)]
 pub mod windows;
 
+/// Set an environment variable during single-threaded process startup.
+///
+/// Callers must invoke this before spawning workers or any other thread that
+/// can read or write the process environment.
+pub fn set_startup_environment(
+    name: impl AsRef<std::ffi::OsStr>,
+    value: impl AsRef<std::ffi::OsStr>,
+) {
+    // SAFETY: the public contract restricts this to pre-threaded startup.
+    unsafe { std::env::set_var(name, value) }
+}
+
 #[cfg(any(windows, target_os = "linux"))]
 pub use self::platform_impl::{protect_secret, unprotect_secret, validate_storage_root};
 

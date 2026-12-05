@@ -41,8 +41,7 @@ fn main() {
     if let Some(home) = home {
         let home = PathBuf::from(home);
         let home = asl_app::paths::canonicalize_existing_root(&home).unwrap_or(home);
-        // SAFETY: command-line processing happens before worker threads start.
-        unsafe { std::env::set_var("ASL_HOME", home) };
+        asl_policy::set_startup_environment("ASL_HOME", home);
     }
     asl_app::logging::startup("core", serde_json::json!({"role": "core"}));
     let result = match args.as_slice() {

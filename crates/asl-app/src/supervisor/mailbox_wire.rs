@@ -512,7 +512,9 @@ fn schedule_lookups(
         }
     }
     while runtime.lookups.len() < MAX_PENDING_LOOKUPS && !runtime.queued_lookups.is_empty() {
-        let intent = runtime.queued_lookups.pop_front().unwrap();
+        let Some(intent) = runtime.queued_lookups.pop_front() else {
+            break;
+        };
         let key = asl_net::mailbox::mailbox_record_key(
             local_agent.0,
             intent.sender_id.0,
@@ -646,7 +648,11 @@ fn decode_batch(bytes: &[u8]) -> Result<Vec<Vec<u8>>, AslError> {
     {
         return Err(AslError::InvalidMessage);
     }
-    let count = u16::from_be_bytes(bytes[9..11].try_into().unwrap()) as usize;
+    let count = u16::from_be_bytes(
+        bytes[9..11]
+            .try_into()
+            .map_err(|_| AslError::InvalidMessage)?,
+    ) as usize;
     if count == 0 {
         return Err(AslError::InvalidMessage);
     }

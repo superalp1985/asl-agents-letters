@@ -1065,7 +1065,9 @@ impl Mailbox {
             Ok(Some(grant)) => Ok(grant),
             Err(error) => Err(error),
         };
-        let waiter = self.permission.take().unwrap();
+        let Some(waiter) = self.permission.take() else {
+            return;
+        };
         let _ = waiter.decision.send(decision);
     }
 

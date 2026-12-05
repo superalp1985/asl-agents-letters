@@ -1,0 +1,62 @@
+name: Safety boundaries
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-production-checks:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.0
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libdbus-1-dev libwayland-dev libx11-dev libxkbcommon-dev libxi-dev libxcursor-dev libxrandr-dev
+      - name: Reject production unwrap
+        run: cargo clippy --workspace --lib --bins --all-features --locked -- -D clippy::unwrap_used
+      - name: Enforce unsafe boundary
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t violations < <(
+            git grep -l -E 'unsafe[[:space:]]*(\{|fn|impl|trait)' -- '*.rs' \
+              | grep -v '^crates/asl-policy/src/platform/' || true
+          )
+          if ((${#violations[@]})); then
+            printf 'unsafe used outside crates/asl-policy/src/platform/:\n%s\n' "${violations[*]}"
+            exit 1
+          fi
+
+  windows-production-checks:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.0
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Reject production unwrap
+        run: cargo clippy --workspace --lib --bins --all-features --locked -- -D clippy::unwrap_used
+      - name: Enforce unsafe boundary
+        shell: pwsh
+        run: |
+          $matches = @(git grep -l -E 'unsafe[[:space:]]*(\{|fn|impl|trait)' -- '*.rs')
+          if ($LASTEXITCODE -gt 1) {
+            exit $LASTEXITCODE
+          }
+          $violations = @(($matches | ForEach-Object { $_ -replace '\\', '/' }) | Where-Object { $_ -notlike 'crates/asl-policy/src/platform/*' })
+          if ($violations.Count -ne 0) {
+            Write-Error "unsafe used outside crates/asl-policy/src/platform/: $($violations -join ', ')"
+            exit 1
+          }
+          exit 0

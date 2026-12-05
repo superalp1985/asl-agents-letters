@@ -838,9 +838,17 @@ fn decode_offline_blob_reference(bytes: &[u8]) -> Result<OfflineBlobReference, A
         })
         .collect::<Result<Vec<_>, AslError>>()?;
     Ok(OfflineBlobReference {
-        blob_id: Hash32(get_hex("blob_id", 32)?.try_into().unwrap()),
-        encryption_key: get_hex("encryption_key", 32)?.try_into().unwrap(),
-        nonce_prefix: get_hex("nonce_prefix", 16)?.try_into().unwrap(),
+        blob_id: Hash32(
+            get_hex("blob_id", 32)?
+                .try_into()
+                .map_err(|_| AslError::InvalidIdentity)?,
+        ),
+        encryption_key: get_hex("encryption_key", 32)?
+            .try_into()
+            .map_err(|_| AslError::InvalidIdentity)?,
+        nonce_prefix: get_hex("nonce_prefix", 16)?
+            .try_into()
+            .map_err(|_| AslError::InvalidIdentity)?,
         retention_until_ms: value
             .get("retention_until_ms")
             .and_then(serde_json::Value::as_u64)

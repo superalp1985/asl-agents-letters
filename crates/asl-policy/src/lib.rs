@@ -34,6 +34,7 @@ pub use platform::linux::notification::{play_notification_sound, send_notificati
 pub use platform::linux::resources::{ResourceSample, local_resource_sample, thread_cpu_time};
 #[cfg(target_os = "linux")]
 pub use platform::linux::tray::{TrayCommand, TrayHandle, set_tray_language, start_tray};
+pub use platform::set_startup_environment;
 #[cfg(windows)]
 pub use platform::windows::file_dialog::{
     choose_avatar_file, choose_local_directory, choose_local_file,
