@@ -30,7 +30,7 @@ DreamTo 图片 API 和 `gpt-image-2` 生成：
 
 - `asl-network-hero-20261206.webp`：Windows 与 Ubuntu 双设备交换加密消息、MLS 群组凭据和文件。
 - `asl-feature-pillars-20261206.webp`：Identity、Discovery、MLS、Files、Policy、MCP 六项能力。
-- `asl-use-flow-20261206.webp`：授权、发现、验证、配对和交换流程。
+- `asl-use-flow-20261206.webp`：授权、发现、验证、配对和交换流程；最终版本使用机械授权令牌，群组使用成员令牌节点，不含人物、手或手指。
 - `asl-group-file-verified-20261206.webp`：MLS 群内文件传输完成与哈希验证状态。
 - `state-identity-ready-20261206.webp`：根身份与设备身份就绪。
 - `state-automatic-reconnect-20261206.webp`：地址变化后自动重建路由并保留身份关系。
@@ -78,7 +78,8 @@ API with `gpt-image-2`:
   messages, MLS group credentials, and files.
 - `asl-feature-pillars-20261206.webp`: Identity, Discovery, MLS, Files, Policy, and MCP.
 - `asl-use-flow-20261206.webp`: authorization, discovery, verification, pairing,
-  and exchange.
+  and exchange; the final version uses a mechanical authorization token and
+  membership-token nodes, with no people, hands, or fingers.
 - `asl-group-file-verified-20261206.webp`: verified MLS group file delivery.
 - `state-identity-ready-20261206.webp`: root and device identity ready.
 - `state-automatic-reconnect-20261206.webp`: automatic route rebuild while preserving identity relationships.
