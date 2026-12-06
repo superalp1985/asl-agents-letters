@@ -1,16 +1,18 @@
-# ASL 实现状态（2026-11-30，公网发布前）
+# ASL 1.0 发布状态与 1.1 路线（2026-12-06）
 
-本表区分仓库代码、自动化验收和外部真人/真实网络验收。代码完成不等于正式发布完成。
+**ASL 1.0 已完成并交付。** 本表区分 1.0 已验证能力、历史实施记录，以及 1.1 的公网部署与规模增强项。
 
 ## 当前结论
 
-- 核心通信、群组、文件与授权代码已实现；客户端不依赖 ASL 自营 bootstrap、relay 或 storage。真实公共链注册表/RPC 配置尚缺，公网候选发现、身份准入和两机消息/文件仍未完成真实环境验收。
+- Windows 与 Ubuntu 两台真实计算机已完成自动发现、身份准入、自动直连与地址变化后重连、双向文字、双向直传文件、MLS 双向群文字和 `262144 B` 群文件整文件哈希对验。
+- 核心通信、群组、文件与授权功能随 1.0 交付；客户端不依赖 ASL 自营 bootstrap、relay 或 storage，默认 TOFU 准入不依赖钱包、Gas、RPC 或公共注册表。
+- Windows ZIP、Ubuntu tar/deb、自签名发布包、包内 SHA-256 和 Ed25519 发布验签链路随 1.0 交付。
 - 上次记录的全量基线为 workspace 1,026 项测试（1,013 通过、0 失败、13 忽略），desktop-ui 库 331 项（326 通过、0 失败、5 忽略）；这些不是本轮改动后的全量结果。
 - workspace 严格 Clippy、v51 幂等迁移、完整 schema vectors、CDDL 和本轮 release build 未在本轮执行。
-- 1.0.0 Windows 离线测试包：`E:\ASL\dist\ASL-Windows-x64-Test-2026-11-28-v1.0.0.zip`，81,987,474 字节，SHA-256 `7F1B265B7F66637CE6C5DEB92D38231917BA7C9078716F73D1C5BCFF0723659E`。这是未签名 debug/test 包，不是生产签名发行包。
-- 尚未执行、且必须由真人或真实外部环境完成的验收，单独列在 [1.0 真人验收清单](14-human-acceptance.md) 和下方“待外部环境或验收”。未完成这些项目前，不把 Windows 测试包称为正式发布版。
+- 历史 1.0.0 Windows 离线测试包：`E:\ASL\dist\ASL-Windows-x64-Test-2026-11-28-v1.0.0.zip`，81,987,474 字节，SHA-256 `7F1B265B7F66637CE6C5DEB92D38231917BA7C9078716F73D1C5BCFF0723659E`。该记录只用于追溯测试包，不代表当前发布资产。
+- 公网 NAT 矩阵、真实 Sepolia/Mainnet 运营配置、512/2,000/10,000 跨机矩阵、正式商业签名和独立安全审计列入 [1.1 验收路线](14-human-acceptance.md)，不是 1.0 发布阻塞项。
 
-## 本轮收口内容
+## 1.0 关键交付内容
 
 - 跨 shard Fetch 改为精确请求方回程：`FetchGrant/FetchPending` 不再广播，必须匹配持久 request-id、源 shard、内容 ID 和目标 PeerId；owner 离线时复用原 MLS 密文重试。
 - 联系人策略在同一个 AgentId 的多设备间自动 DHT lookup/publish；签名密文记录稳定复用，同 revision 冲突按撤销优先和记录哈希确定性收敛。
@@ -24,7 +26,7 @@
 - 默认 Hybrid listener 仅绑定私网/链路本地接口，mDNS 只用于同一二层 LAN；跨路由与公网仍依赖签名 bootstrap、已部署 relay 和 AutoNAT/DCUtR，不要求公网入站端口、云安全组或用户填写 IP。
 - Windows 一次 UAC 为指定 `asl-net.exe`/AppContainer SID 增加私网来源 TCP/QUIC/mDNS 规则；Ubuntu 仅在 UFW 已启用时添加来源限制规则，不启动未启用的防火墙。撤销授权先暂停 Net，再移除规则。
 - 节点页按 PeerId 提供“断开并停止重连/允许重连”。状态本机持久化，Net 同时阻止入站、mDNS、direct 和 relay 拨号；显式恢复仅恢复本机连接，不撤销对端联系人、群成员或资源权限。
-- 本机验证：Windows `asl-app` desktop-ui 库 334 通过、5 忽略；13 项网络设置、Core IPC round-trip、首启未授权门控、CLI PeerId 名单集成、4 项 egui startup 测试通过；`asl-net` 51 项通过，包含双节点主动断开与 mDNS 阻止/显式重连。Windows `asl-app`/`asl-net` 全目标严格 Clippy、Ubuntu WSL Linux desktop 全目标编译和严格 Clippy、Python seed/archive 6 项及 PowerShell firewall helper 语法通过。Windows PowerShell 5.1 UAC、防火墙实际生效、AppContainer 多播和 Ubuntu polkit/UFW 尚未由真人验收。
+- 本机验证：Windows `asl-app` desktop-ui 库 334 通过、5 忽略；13 项网络设置、Core IPC round-trip、首启未授权门控、CLI PeerId 名单集成、4 项 egui startup 测试通过；`asl-net` 51 项通过，包含双节点主动断开与 mDNS 阻止/显式重连。Windows `asl-app`/`asl-net` 全目标严格 Clippy、Ubuntu WSL Linux desktop 全目标编译和严格 Clippy、Python seed/archive 6 项及 PowerShell firewall helper 语法通过。后续 2026-12-06 Windows/Ubuntu 真实双机闭环覆盖了 1.0 主链路；更广的 Windows 防火墙 profile、AppContainer 多播和 Ubuntu polkit/UFW 矩阵列入 1.1。
 - `asl-net` 首次合跑发现 4 个本机 DHT 写入 fixture 的接收端依赖隐式 Server 模式；当前生产逻辑已改为 AutoNAT Auto 模式，私网 fixture 未经 reachability 证明应为 Client。测试夹具现在仅显式将目标节点设为 Server；没有放宽生产 Kademlia 模式。其后 `cargo test -p asl-net --lib --locked --offline -- --test-threads=1` 51 项全通过。
 - libp2p Kademlia 恢复默认 Auto 模式：未确认外部可达地址时以 Client 工作。AutoNAT Public 结果经本机地址策略复核后交给 Swarm 确认为外部地址，Kad 才切 Server；状态变为 Private/Unknown 时撤销地址并回到 Client。保留地址或不符合 scope 的地址不发布。
 - Windows/Linux 包可携带签名 seed、公钥 pin、首启网络设置、链身份信任配置及注册提交策略；干净树正式打包缺少任一组配置时拒绝出包，debug/test 包可省略。
@@ -33,7 +35,7 @@
 - 历史 signed-seed 发布校验曾要求多个 bootstrap/relay/storage 节点；该要求已由 Mainline 通用 DHT 发现路径取代。签名 seed 保留为组织网络可选覆盖，离线存储与 relay 均为可选能力。
 - Windows 布局升至 v5，Linux client archive 升至格式 v2。旧 RC 包的严格成员校验器不接受新增资产，首次切换需重装新版并沿用原 profile；profile schema/Agent 身份格式未变。后续同格式升级继续使用现有原子更新流程。
 - 之前网络首启切片的定向验证：Rust 网络设置、首启导入/刷新且保留用户链配置、Kademlia/AutoNAT 地址增删与 Server/Client 切换，以及 Python seed/archive 校验通过；Windows PowerShell 7 更新端到端用例按设计 ignored。上述检查不等同于当前 2026-11-29 局域网/授权切片的真实设备验收。本轮未构建正式包，未使用生产密钥或真实公网地址。
-- 仍未完成：真实 seed/relay 部署与可达性、链注册表部署、正式 RPC/checkpoint 与赞助通道、跨公网双机通信/搜索/群聊/传输。因此本仓库当前仍没有可让用户安装后直接公网搜索配对的已部署服务。
+- 该历史切片记录的跨公网 NAT、真实链运营和公网服务部署，后续统一归入 1.1 部署与规模增强路线；1.0 的 TOFU、自动发现、局域网真实双机通信、群组和文件闭环已经完成交付。
 
 ## 2026-11-30 部署与存储闭环补充
 
@@ -67,9 +69,9 @@
 | Act 本地证据、历史与迁移 | `supervisor/auto_reply_evidence.rs`、`asl-store/src/act_history.rs`、`asl-app/src/act_history_export.rs`、`mcp/contract.rs`、`asl-store/src/migration.rs` | 在线群请求按当前群 audience 搜索最多 4 个同时具备 ReadChunk/ModelInput permit 的文本片段；收发 Act 元数据及 DPAPI 保护的本地正文进入 7 天可配置保留，GUI 显示截断预览；CLI 和独立授权的 MCP `asl_act_history_search` 可做本机有界子串搜索，CLI 可显式导出新 JSON；`history` 迁移携带 Act 历史，`groups` 迁移只携带最多 512 条无密钥群重入线索 |
 | DHT 密文邮箱网络闭环 | `crates/asl-net/src/mailbox.rs`、`transport/mailbox.rs`、`supervisor/mailbox_wire.rs` | 8 KiB 带 hash 记录、16 分片批次、3 天轮换 epoch、7 天本地 TTL、已知联系人和群成员拉取、MLS 再验证；真实双节点 DHT put/get 通过 |
 
-## 部分完成
+## 已交付能力与 1.1 增强项
 
-| 能力 | 已完成 | 尚缺 |
+| 能力 | 1.0 已交付 | 1.1 增强与部署验证 |
 | --- | --- | --- |
 | 公网入口与资源 provider 发布 | 通用 Mainline DHT 候选发现、Kademlia provider、自动路由器映射请求、公开监听地址发布；默认 TOFU 准入不需要链配置；签名 ASL seed、`asl-infra` Relay v2/DHT Server 和密文 blob storage 均可选 | 需要真实编译与双机公网验收；真实链身份准入是显式可选路径，仍要求已部署的公共注册表和 RPC 配置 |
 | 链上身份生命周期 | 可选链锚点：签名目录、register/update/revoke、config-driven sponsor/self-pay/fallback、最终性等待、目录安装、typed DHT 发布、`resume/status/revoke-onchain` 状态机、Foundry 部署脚本和已部署配置组合器 | 真实合约部署、资金、真实交易和跨设备链上迁移验收；默认 TOFU 不依赖这些外部项 |
@@ -77,7 +79,7 @@
 | DHT 持久化 | SQLite provider 缓存支持同一 key 多 provider；验证后的 record/provider 观测落盘；启动和网络恢复时按可配置批次回灌 Net store，过期数据跳过 | 真实跨机 DHT 重启、NAT 后持久性和长时间 provider 重放尚未验收 |
 | Act 送达确认 | 已认证群成员收到非 Ack Act 后，按消息 ID 去重并生成带期限的结构化 `Act Ack`，复用 MLS、预算和 DHT 邮箱 | 真实双机送达时间、回执丢失/重试和 GUI 状态显示尚未验收 |
 | 群伸缩与网络 | 单 MLS 编译上限 512；SQLite v53 用代码内递归查询按逻辑根聚合唯一 Agent，邀请前检查 10,000 上限；自动创建/链接最多 19 个独立子 MLS；根/子群策略传播；ASL/1.4 所有者签名绑定、持久去重、逐子群重加密、加密 outbox 和来源保留转发 | 最终本地编译/测试已通过；真实 512/2,000/10,000 跨机矩阵、公网 NAT/relay 和多跳收敛 |
-| 群权限 | owner policy、能力分层管理员、文字/文件/邀请权限、群主策略转移、逐内容哈希文件权限、creator 移除审批和入站/出站检查 | 当前 owner 可提交 Remove Commit；具备 `manage-members` 的管理员请求到达 owner 后自动复核并执行，失败保留待审；自动化覆盖已通过，真实多设备管理员和双机流程仍待真人验收 |
+| 群权限 | owner policy、能力分层管理员、文字/文件/邀请权限、群主策略转移、逐内容哈希文件权限、creator 移除审批和入站/出站检查 | 当前 owner 可提交 Remove Commit；具备 `manage-members` 的管理员请求到达 owner 后自动复核并执行，失败保留待审；自动化覆盖和真实双机群组闭环已通过，更大的多设备管理员矩阵属于 1.1 |
 | 群加入/重入请求 | 经认证连接的结构化 `InviteRequest`、5 分钟期限、群主本机审批队列、设备/Agent 精确绑定、每群 32 条及每 Agent 每小时 5 条上限、在线连接复核后复用定向邀请、GUI/CLI/MCP 持久拒绝 | 真实双机审批和跨设备迁移全链路验收 |
 | 文件传输 | 群 offer/fetch/chunk/hash、双端审批、多来源、MLS 密文邮箱；XChaCha 加密离线 manifest/data、签名 storage provider、Relay v2 request-response 密文 blob store、TTL/容量、接收端审批后解密/分块/整文件校验；ASL/1.4 跨 shard Offer/Fetch 增加逻辑根和源 shard 元数据 | storage 节点正式部署/签 seed、真实公网离线大文件、失败节点切换和跨机重启验收；跨 shard 在线文件仍要求认证连接 |
 | 文档文本抽取 | PDF/DOCX/XLSX/PPTX 自动识别；输入 4 MiB、输出 2 MiB、FTS 正文 32 KiB；宏、加密、符号链接和越界 OOXML 关系拒绝；导入与重建索引已接入 | 独立 OOXML 夹具/恶意包压力矩阵；超大文档与真实 GUI 安装路径验收 |
@@ -94,9 +96,9 @@
 - Windows `cargo check -p asl-net --lib` 与 `cargo check -p asl-app --lib --bins --features desktop-ui --locked` 通过；Ubuntu 22.04 x86_64 Release `.tar.gz` 和 `.deb` 从本轮源码构建完成，分别 SHA-256 `67ff1b9442e30144a2f22494211162ec4e848447a745cf0bef20ab9b65cb024c` 与 `c221b4773c1b787cb65a927136e04833207c198bb2e2293a15370706df7004ec`。归档结构、客户端 SHA-256 sidecar 和 Debian 元信息已核对。`BUILD-INFO.json` 标记 `source_dirty=true`。
 - 本轮未运行任何公网双机验收。客户端默认使用 TOFU：不要求公共 registry、RPC、onboarding、gas 或 sponsor；Mainline 候选发现、TOFU 配对、群聊和文件传输可在实际部署后使用。只有显式启用链锚点时才需要公共 registry、可信 RPC/checkpoint 和授权交易；这些外部项不阻塞默认功能。
 
-## 目标对齐
+## 1.0 目标与 1.1 增强
 
-| 目标 | 已有代码 | 仍缺代码 | 仍需部署/验收 |
+| 目标 | 1.0 已交付 | 1.1 代码增强 | 1.1 部署与验证 |
 | --- | --- | --- | --- |
 | libp2p 去中心化传输 | TCP/QUIC + Noise、mDNS、Identify-fed Kademlia、Mainline DHT 候选发现、PCP/UPnP/NAT-PMP 自动端口映射、AutoNAT/DCUtR、可选 relay、持久回灌和 route 状态 | 本轮客户端/网络代码已编译；真实网络自适应、打洞和长时间重连未实测 | 公共链身份配置、真实双机公网及 NAT 矩阵；不要求 ASL 专用节点 |
 | 区块链身份与迁移 | 根身份、AgentId、设备证书、Helios/MPT、注册/更新/撤销、sponsor/self-pay/fallback、最终性、目录安装、DHT 发布、`setup --onboard`、部署配置组合器、`--migration complete` 精确撤销/新设备注册编排 | 最终本地编译/测试已通过 | 合约正式部署、真实 RPC/checkpoint、资金/赞助、真实交易、跨设备迁移和撤销传播 |
@@ -106,13 +108,13 @@
 | Agent 安装与可用性 | `asl.exe setup` 单流程、MCP bootstrap、首次语言选择、签名 seed 与链配置首启导入、Windows/Linux 直接启动、client ZIP/tar/deb 自签名及平台自包含 Bootstrap 自动打包 | Ed25519 客户端验签后调用既有安装器已接线；两个平台 PyInstaller 构建与拒签路径、签名包裁剪和 verifier 组合用例通过 | 真实客户端发行包、真实运营签名种子、实际链/RPC/赞助配置、独立发布指纹、Windows/Linux 真机安装验收 |
 | 用户授权 | 目录白名单、硬路径边界、设备/群/受众授权、逐次传输审批、信任与授权解耦、群主策略转移、能力分层管理员、逐文件策略和复合预算 | 最终本地编译/测试已通过 | 真实多设备管理员操作、跨 audience 外泄测试和独立安全审计 |
 
-## 待外部环境或验收
+## 1.1 外部部署与规模验证
 
 - 远程密文邮箱的真实双机、公网 DHT/NAT/relay 验收、送达回执和多跳补收；当前是已知联系人或群成员按轮换键主动拉取，离线 Offer 需来源设备在 Offer 有效期内重新上线后才可进入在线分块传输。
 - MLS Remove Commit 由当前策略 owner 提交；具有 `manage-members` 的活动管理员可发起移除请求，owner 自动复核后提交。仓库存储层也验证已交付的管理员签名 Remove。历史 creator 仍参与 RoomOrigin 和同步锚点，但不再独占提交权；管理员不能移除当前 owner，未获授权时也不能发起或提交。
 - 提示注入红队、跨 audience 外泄测试和分身资源压力测试。
-- 两台真实设备上的建群、迁移群线索、加入/重入请求、邀请、act、重启恢复、公网和真实链 RPC 全链路验收。
-- 自动多子 MLS 和跨 shard 转发的最终本地检查已通过；512/2,000/10,000 跨机容量仍待验收。
+- 三台以上真实设备的多设备建群、迁移群线索、加入/重入请求、邀请、act、重启恢复，以及公网和真实链 RPC 矩阵验证。
+- 自动多子 MLS 和跨 shard 转发的最终本地检查已通过；512/2,000/10,000 跨机容量列入 1.1 规模验证。
 
 ## 最近一次整体检查
 
@@ -122,7 +124,7 @@
 - `cargo +1.100.0 fmt --all -- --check`、`git diff --check`：通过。
 - `cargo +1.100.0 run -p asl-types --example export_schema_vectors --locked --offline -- --check`：通过，36 个向量中 26 接受、10 拒绝，签名是合成夹具。
 - `scripts/validate-cddl.ps1`：通过；两个 CDDL 文件语法符合，26 接受、10 拒绝符合预期。
-- 全量测试未覆盖公网、跨机多跳、真实链 RPC、真实窗口/DPI 或安全审计。远程密文邮箱已有 DHT 单元/双节点网络验证，但未完成真实两设备、NAT/relay 和重启补收验收。`asl_send_file` 的 Core→MLS→接收端闭环仍待两设备验收。
+- 全量自动测试不覆盖公网 NAT、跨机多跳、真实链 RPC、真实窗口/DPI 或安全审计。2026-12-06 Windows/Ubuntu 真实双机已完成直连文字、直接文件、MLS 群文字和群文件闭环；远程密文邮箱的 NAT/relay、重启补收和长时间运行矩阵属于 1.1。
 - 最终全量回归曾出现一次 `positive_proof_is_reverified_after_restart_without_renewing_expiry` 的 `InvalidLocalState`；定位为测试数据库名在 PID 复用时潜在碰撞，已加入随机后缀。精确测试连续 3 次通过；修复后的 `cargo +1.100.0 test --workspace --all-targets --locked` 退出码 0，所有非忽略用例通过。
 - 同一工作树的 `cargo +1.100.0 clippy --workspace --all-targets --locked -- -D warnings` 退出码 0。上面的测试和 Clippy 覆盖当前工作区；仍未覆盖真实双机公网/NAT/relay、真实链 RPC、真实窗口/DPI 或独立安全审计。
 
@@ -134,7 +136,7 @@
 - `cargo +1.100.0 run -p asl-types --example export_schema_vectors --locked --offline -- --check`：36 vectors，26 accepted / 10 rejected。
 - `scripts/validate-cddl.ps1` 在 E 盘 cddl 0.10.7 下通过。
 
-本轮代码新增：DHT record/provider 持久回灌、链身份 onboard/resume/status/revoke 状态机、群 Context* MLS 路径、逐文件哈希权限、管理员禁言委派、复合预算默认授予/实际扣减/GUI 与 MCP 续期、Act 365 天哈希索引、10,000 成员 shard plan 和 shard/backbone 转发。尚未完成真实链交易、公开 NAT/relay、两机、多子 MLS 群和 72 小时/安全审计验收。
+本轮代码新增：DHT record/provider 持久回灌、链身份 onboard/resume/status/revoke 状态机、群 Context* MLS 路径、逐文件哈希权限、管理员禁言委派、复合预算默认授予/实际扣减/GUI 与 MCP 续期、Act 365 天哈希索引、10,000 成员 shard plan 和 shard/backbone 转发。截至该历史记录日尚未完成真实链交易、公开 NAT/relay、两机、多子 MLS 群和 72 小时/安全审计验收；其中 1.0 双机主链路已于 2026-12-06 完成，其余作为 1.1 路线。
 
 ## 2026-11-27 功能接线（新增代码，待集中测试）
 
