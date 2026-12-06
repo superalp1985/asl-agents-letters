@@ -401,10 +401,10 @@ async fn serve(
                     Request::ReceiveOffer(args) => {
                         let id = parse_id(&args.offer_id);
                         match (id, mail, session.inbox) {
-                            (Ok(id), Some(mail), Some(inbox)) if subscribed && seen_offers.contains(&id) => {
+                            (Ok(id), Some(mail), Some(inbox)) => {
                                 session.receive_offer(mail, id, inbox).await
                             }
-                            (Ok(id), Some(mail), None) if subscribed && seen_offers.contains(&id) => {
+                            (Ok(id), Some(mail), None) => {
                                 request_permission(&mut permission, mail.request_inbox(id, grant.scope)).await
                             }
                             (Err(code), _, _) => Err(code),
@@ -770,18 +770,53 @@ async fn fetch_direct_file(
         .and_then(|value| value.to_str())
         .ok_or(ErrorCode::InvalidMessage)?
         .to_owned();
+    crate::logging::event(
+        "core",
+        "info",
+        "fetch_direct_file_started",
+        json!({
+            "offer_id": alloy_primitives::hex::encode(offer_id.0),
+            "parent": parent.to_string_lossy(),
+            "filename": filename,
+        }),
+    );
     let inbox = mail
         .authorize_inbox(parent.to_path_buf(), 64 << 30)
         .await
         .map_err(error_code)?;
+    crate::logging::event(
+        "core",
+        "info",
+        "fetch_direct_file_inbox_authorized",
+        json!({
+            "offer_id": alloy_primitives::hex::encode(offer_id.0),
+            "inbox_grant": alloy_primitives::hex::encode(inbox.0),
+        }),
+    );
     let mut selection = mail
         .claim_offer(offer_id, inbox, grant.scope)
         .await
         .map_err(error_code)?;
+    crate::logging::event(
+        "core",
+        "info",
+        "fetch_direct_file_claimed",
+        json!({
+            "offer_id": alloy_primitives::hex::encode(offer_id.0),
+            "content_id": alloy_primitives::hex::encode(selection.content_id.0),
+            "expected_file_size": selection.expected_file_size,
+        }),
+    );
     selection.filename = filename;
     let ticket = downloads
         .submit(DownloadJob::Fetch(Box::new(selection)))
         .map_err(error_code)?;
+    crate::logging::event(
+        "core",
+        "info",
+        "fetch_direct_file_queued",
+        json!({"offer_id": alloy_primitives::hex::encode(offer_id.0)}),
+    );
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10 * 60);
     loop {
         if tokio::time::Instant::now() >= deadline {
@@ -789,6 +824,15 @@ async fn fetch_direct_file(
         }
         match ticket.try_recv().map_err(error_code)? {
             Some(DownloadEvent::Completed(info)) => {
+                crate::logging::event(
+                    "core",
+                    "info",
+                    "fetch_direct_file_completed",
+                    json!({
+                        "offer_id": alloy_primitives::hex::encode(offer_id.0),
+                        "bytes": info.file_size,
+                    }),
+                );
                 let (bytes, sha256) = hash_file(&info.destination_path).map_err(error_code)?;
                 return Ok(json!({
                     "schema": "asl-file-get-v1",
@@ -800,7 +844,18 @@ async fn fetch_direct_file(
                     "sha256": sha256,
                 }));
             }
-            Some(DownloadEvent::Failed(error)) => return Err(error_code(error)),
+            Some(DownloadEvent::Failed(error)) => {
+                crate::logging::event(
+                    "core",
+                    "warn",
+                    "fetch_direct_file_failed",
+                    json!({
+                        "offer_id": alloy_primitives::hex::encode(offer_id.0),
+                        "error": format!("{error:?}"),
+                    }),
+                );
+                return Err(error_code(error));
+            }
             Some(
                 DownloadEvent::AwaitingApproval { .. }
                 | DownloadEvent::ContextCandidate { .. }

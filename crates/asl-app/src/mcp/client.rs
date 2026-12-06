@@ -152,9 +152,6 @@ impl Client {
             Request::ConfirmContext(_) if connection.capabilities["confirm_context"] != true => {
                 Err(ErrorCode::PolicyDenied)
             }
-            Request::ReceiveOffer(_) if connection.capabilities["receive_offer"] != true => {
-                Err(ErrorCode::PolicyDenied)
-            }
             Request::RecoveryTask(_) | Request::RecoveryEvents(_)
                 if connection.capabilities["task_recovery"] != true =>
             {
@@ -201,8 +198,8 @@ impl Client {
         let permit = Arc::clone(&self.opening)
             .try_acquire_owned()
             .map_err(|_| ErrorCode::Busy)?;
-        let root =
-            crate::paths::canonicalize_existing_root(&self.root).unwrap_or_else(|_| self.root.clone());
+        let root = crate::paths::canonicalize_existing_root(&self.root)
+            .unwrap_or_else(|_| self.root.clone());
         let recovery = self.recovery;
         let runtime = tokio::runtime::Handle::current();
         // NTFS traversal and pipe ownership checks are synchronous. Keep the

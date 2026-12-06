@@ -30,7 +30,7 @@ mod incoming;
 pub use incoming::{CorruptFetchManifest, FetchManifestDetails, VerifiedFetchManifest};
 use incoming::{IncomingFetchTracker, PendingManifest};
 
-const PERMIT_LIFETIME_MS: u64 = 10_000;
+const PERMIT_LIFETIME_MS: u64 = asl_policy::lease::LEASE_TTL_MS;
 const MAX_PENDING_BULK_REQUESTS: usize = 64;
 const MAX_COMPLETED_BULK_RESPONSES: usize = 64;
 pub(crate) const FETCH_TIMEOUT_MS: u64 =
@@ -631,6 +631,24 @@ impl TransferService {
             content_id: request.content_id,
             expires_at_ms,
         })
+    }
+
+    pub(crate) fn register_outgoing_fetch(
+        &mut self,
+        connection_id: [u8; 16],
+        requester: &DirectRequester,
+        request: &FetchRequest,
+        now_ms: u64,
+    ) -> Result<(), AslError> {
+        self.incoming_fetches.register_until(
+            connection_id,
+            requester,
+            request.message_id.0,
+            request,
+            None,
+            now_ms,
+            now_ms.saturating_add(FETCH_TIMEOUT_MS),
+        )
     }
 
     pub(crate) fn finish_fetch(

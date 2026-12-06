@@ -54,7 +54,7 @@ async fn next_reserved(transport: &mut LocalTransport, expected: libp2p::PeerId)
                 relay_peer_id,
                 address,
             } if relay_peer_id == expected => return address,
-            TransportEvent::InboundRejected
+            TransportEvent::InboundRejected { .. }
             | TransportEvent::Listening(_, _)
             | TransportEvent::RelayReserved { .. } => {}
             TransportEvent::RelayUnavailable { relay_peer_id } => {
@@ -75,7 +75,7 @@ async fn next_reservation_after_recovery(
                 relay_peer_id,
                 address,
             } if relay_peer_id == expected => return address,
-            TransportEvent::InboundRejected
+            TransportEvent::InboundRejected { .. }
             | TransportEvent::Listening(_, _)
             | TransportEvent::RelayReserved { .. }
             | TransportEvent::RelayUnavailable { .. }
@@ -110,7 +110,7 @@ async fn next_reservations(transport: &mut LocalTransport, expected: &[libp2p::P
             TransportEvent::RelayUnavailable { relay_peer_id } => {
                 panic!("relay became unavailable before reservation: {relay_peer_id}");
             }
-            TransportEvent::InboundRejected
+            TransportEvent::InboundRejected { .. }
             | TransportEvent::Listening(_, _)
             | TransportEvent::RelayReserved { .. } => {}
             event => panic!("unexpected relay event: {event:?}"),
@@ -160,7 +160,7 @@ async fn next_connected(
             {
                 return Ok(connection);
             }
-            TransportEvent::InboundRejected
+            TransportEvent::InboundRejected { .. }
             | TransportEvent::Listening(_, _)
             | TransportEvent::RelayReserved { .. }
             | TransportEvent::RelayUnavailable { .. }

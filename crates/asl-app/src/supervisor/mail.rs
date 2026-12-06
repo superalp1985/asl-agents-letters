@@ -365,11 +365,7 @@ impl Supervisor {
             MailCommand::ContactStatus { reply } if !reply.is_closed() => {
                 let _ = reply.send(self.contact_status());
             }
-            MailCommand::SendDirectMessage {
-                agent,
-                text,
-                reply,
-            } if !reply.is_closed() => {
+            MailCommand::SendDirectMessage { agent, text, reply } if !reply.is_closed() => {
                 let _ = reply.send(self.send_direct_message(agent, text));
             }
             MailCommand::SendDirectFile {
@@ -386,9 +382,7 @@ impl Supervisor {
                 reply,
             } if !reply.is_closed() => {
                 let _ = reply.send((|| {
-                    let grant = self
-                        .libraries
-                        .authorize_inbox_directory(&path, max_bytes)?;
+                    let grant = self.libraries.authorize_inbox_directory(&path, max_bytes)?;
                     asl_store::open_store(&self.state_database)?
                         .set_download_mode(asl_store::transfers::DownloadMode::Automatic)?;
                     Ok(grant)
@@ -551,16 +545,31 @@ impl Supervisor {
                     let held = self.mailbox.live_offer(handle, now)?;
                     let store = self.network_report.store();
                     if store.network_pause_requested()?
-                        || (scope == QueryScope::ContactsOnly
+                        || (held.room.is_none()
+                            && scope == QueryScope::ContactsOnly
                             && !store.authorized_contacts()?.contains(&held.source.agent_id))
                     {
                         return Err(AslError::PolicyDenied);
                     }
                     if let Some((room, epoch, group)) = &held.room {
+                        let connection = if held.connection != [0; 16] {
+                            held.connection
+                        } else {
+                            self.admission
+                                .as_ref()
+                                .ok_or(AslError::NotFound)?
+                                .admitted_connections(now)
+                                .into_iter()
+                                .find(|(agent, _, peer)| {
+                                    *agent == held.source.agent_id && *peer == held.source.peer_id
+                                })
+                                .map(|(_, connection, _)| connection)
+                                .ok_or(AslError::NotFound)?
+                        };
                         if !GroupInboundPolicy::load(store)?.browse_enabled
                             || !self
                                 .current_group_requester(
-                                    held.connection,
+                                    connection,
                                     &held.source.peer_id,
                                     *room,
                                     *epoch,
@@ -760,12 +769,7 @@ impl Supervisor {
             offline_blob_reference: None,
         };
         let command = admission
-            .authorize_control_command(
-                connection,
-                message_id.0,
-                WireFrame::Offer(offer),
-                now,
-            )?
+            .authorize_control_command(connection, message_id.0, WireFrame::Offer(offer), now)?
             .into_ipc()?;
         if !self.net.try_send(&command)? {
             return Err(AslError::QuotaExceeded);
@@ -2192,10 +2196,11 @@ impl Supervisor {
         scope: QueryScope,
     ) -> Result<DownloadSelection, AslError> {
         let now = unix_time_ms()?;
-        let held = self.mailbox.take_offer(handle, now)?;
+        let mut held = self.mailbox.take_offer(handle, now)?;
         let store = self.network_report.store();
         if store.network_pause_requested()?
-            || (scope == QueryScope::ContactsOnly
+            || (held.room.is_none()
+                && scope == QueryScope::ContactsOnly
                 && !store.authorized_contacts()?.contains(&held.source.agent_id))
         {
             return Err(AslError::PolicyDenied);
@@ -2228,7 +2233,7 @@ impl Supervisor {
                 return Err(AslError::PolicyDenied);
             }
         }
-        if let Some((room, epoch, binding)) = &held.room {
+        if let Some((room, epoch, binding)) = &mut held.room {
             let connection = if held.connection != [0; 16] {
                 held.connection
             } else {
@@ -2248,19 +2253,22 @@ impl Supervisor {
                 .ok_or(AslError::PolicyDenied)?;
             if !GroupInboundPolicy::load(store)?.browse_enabled
                 || member.direct.agent != held.source.agent_id
-                || member.group_id != binding.group_id
+                || member.wire_id != *room
                 || member.membership_epoch != binding.membership_epoch
             {
                 return Err(AslError::PolicyDenied);
             }
+            let local_group_id = member.group_id.clone();
             if !store.group_can_access_file(
-                &binding.group_id,
+                &local_group_id,
                 &self.device_peer_id,
                 &held.content,
                 GroupFileAccessKind::Fetch,
             )? {
                 return Err(AslError::PolicyDenied);
             }
+            binding.group_id = local_group_id;
+            binding.membership_epoch = member.membership_epoch;
         } else {
             let admission = self.admission.as_mut().ok_or(AslError::NotFound)?;
             if read_mode(store)? == InboundMode::Disabled

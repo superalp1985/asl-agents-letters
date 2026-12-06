@@ -75,7 +75,10 @@ use crate::codec::{
 const MAX_LISTENERS: usize = 16;
 const MAX_PENDING_INBOUND: usize = 8;
 const MAX_PENDING_OUTBOUND: usize = 8;
-const MAX_CONNECTIONS: usize = 16;
+// Relay reservations consume the same budget as peer connections. The
+// recommended rendezvous set alone can hold 16 relays, so a 16-connection
+// cap lets relay maintenance deny every new peer before admission starts.
+const MAX_CONNECTIONS: usize = 64;
 const MAX_PENDING_DISCOVERY_DIALS: usize = 8;
 const MAX_DISCOVERY_CANDIDATES: usize = 128;
 const MAX_PENDING_DISCOVERY_OBSERVATIONS: usize = 256;
@@ -467,7 +470,9 @@ pub enum TransportEvent {
     BlobRequestFailed {
         request_id: [u8; 16],
     },
-    InboundRejected,
+    InboundRejected {
+        error: String,
+    },
     DialFailed {
         peer_id: PeerId,
         failure: DialFailure,
@@ -1860,8 +1865,10 @@ impl LocalTransport {
                     }
                     return Err(io::Error::other("network listener error"));
                 }
-                SwarmEvent::IncomingConnectionError { .. } => {
-                    return Ok(TransportEvent::InboundRejected);
+                SwarmEvent::IncomingConnectionError { error, .. } => {
+                    return Ok(TransportEvent::InboundRejected {
+                        error: error.to_string(),
+                    });
                 }
                 SwarmEvent::OutgoingConnectionError {
                     peer_id,
@@ -4151,20 +4158,15 @@ mod tests {
         }
         assert!(reserve_outbound(&mut admission, outgoing.next().unwrap()).is_err());
 
-        let inbound = ConnectionId::new_unchecked(1);
-        let connected_peer = peer();
-        admission
-            .handle_established_inbound_connection(inbound, connected_peer, &addr, &addr)
-            .unwrap();
-        record_established(&mut admission, inbound, connected_peer, &addr);
-        assert!(reserve_inbound(&mut admission, incoming.next().unwrap()).is_err());
+        admission.pending_incoming.clear();
+        admission.pending_outgoing.clear();
+        while admission.established.len() + 1 < MAX_CONNECTIONS {
+            admission.established.insert(peer());
+        }
 
-        admission.on_swarm_event(FromSwarm::DialFailure(DialFailure {
-            peer_id: None,
-            connection_id: ConnectionId::new_unchecked(MAX_CONNECTIONS + 1),
-            error: &DialError::NoAddresses,
-        }));
-        reserve_inbound(&mut admission, incoming.next().unwrap()).unwrap();
+        let inbound = 1;
+        reserve_inbound(&mut admission, inbound).unwrap();
+        assert!(reserve_inbound(&mut admission, incoming.next().unwrap()).is_err());
         assert!(reserve_outbound(&mut admission, outgoing.next().unwrap()).is_err());
     }
 }

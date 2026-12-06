@@ -1,6 +1,6 @@
 //! Local, short-lived decisions about binding an existing inbox to one live MCP session.
 use asl_types::{error::AslError, ids::Id128};
-use rusqlite::{Connection, Transaction, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
 use crate::{Store, database_error, read_setting, write_setting};
@@ -56,6 +56,27 @@ fn require_active_inbox(db: &Connection, grant: Id128) -> Result<(), AslError> {
 }
 
 impl Store {
+    pub fn active_inbox_grant(&self) -> Result<Option<Id128>, AslError> {
+        let value: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT write_grant_id FROM write_grants
+                 WHERE kind='inbox' AND status='active'
+                 ORDER BY rowid DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(database_error)?;
+        value
+            .map(|text| {
+                let mut bytes = [0; 16];
+                hex::decode_to_slice(text, &mut bytes).map_err(|_| AslError::InvalidDatabase)?;
+                Ok(Id128(bytes))
+            })
+            .transpose()
+    }
+
     pub fn request_host_inbox(&self, id: Id128, now: u64) -> Result<(), AslError> {
         let tx = Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)
             .map_err(database_error)?;

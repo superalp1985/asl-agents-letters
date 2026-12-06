@@ -393,6 +393,24 @@ impl Supervisor {
             _ => Ok(()),
         };
         if result.is_err() {
+            if let Err(error) = &result {
+                crate::logging::event(
+                    "core",
+                    "warn",
+                    "pake_event_failed",
+                    serde_json::json!({
+                        "error": error.to_string(),
+                        "connection_id": alloy_primitives::hex::encode(connection_id),
+                        "event": match event {
+                            AdmittedNetworkEvent::ControlRequest { request: WireFrame::PakeStart(_), .. } => "pake_start",
+                            AdmittedNetworkEvent::ControlRequest { request: WireFrame::PakeConfirm(_), .. } => "pake_confirm",
+                            AdmittedNetworkEvent::ControlResponse { response: WireFrame::PakeAnswer(_), .. } => "pake_answer",
+                            AdmittedNetworkEvent::ControlResponse { response: WireFrame::PakeReceipt(_), .. } => "pake_receipt",
+                            _ => "other",
+                        },
+                    }),
+                );
+            }
             if let AdmittedNetworkEvent::ControlRequest {
                 request: WireFrame::PakeConfirm(confirm),
                 ..

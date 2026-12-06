@@ -1914,7 +1914,17 @@ impl Supervisor {
         let groups = self.groups.as_ref()?;
         let admission = self.admission.as_ref()?;
         let agent = groups.store.mls_peer_agent(sender).ok().flatten()?;
-        let direct = admission.direct_requester(connection_id, agent)?;
+        let direct = match admission.direct_requester(connection_id, agent) {
+            Some(direct) => direct,
+            None => {
+                groups
+                    .store
+                    .cached_group_requester(wire_id, agent, sender, unix_time_ms().ok()?)
+                    .ok()
+                    .flatten()?
+                    .direct
+            }
+        };
         let snapshot = groups.store.mls_room_snapshot(wire_id).ok().flatten()?;
         let (state, _) = groups.store.mls_room_progress(wire_id).ok().flatten()?;
         (state == "active"

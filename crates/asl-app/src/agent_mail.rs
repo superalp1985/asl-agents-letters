@@ -1030,6 +1030,11 @@ impl Mailbox {
         store: &asl_store::Store,
         now: u64,
     ) -> Result<InboxDecision, AslError> {
+        if let Some(grant) = store.active_inbox_grant()? {
+            let (decision, result) = oneshot::channel();
+            let _ = decision.send(Ok(grant));
+            return Ok(result);
+        }
         if self.permission.is_some() {
             return Err(AslError::QuotaExceeded);
         }
@@ -1438,13 +1443,7 @@ mod context_offer_tests {
             expires_at_ms: 100,
             text: "hello".into(),
         };
-        assert!(mailbox.observe(
-            source,
-            [4; 16],
-            None,
-            &WireFrame::DirectMessage(message),
-            3,
-        ));
+        assert!(mailbox.observe(source, [4; 16], None, &WireFrame::DirectMessage(message), 3,));
         let event = events.try_recv().unwrap();
         assert_eq!(event.kind, "message");
         assert_eq!(event.details["text"], json!("hello"));

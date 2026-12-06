@@ -292,12 +292,10 @@ impl Supervisor {
                 .network_report
                 .set_runtime(NetworkRuntimeState::ResumeFailed);
         } else {
-            supervisor
-                .net
-                .apply_settings(
-                    &supervisor.network_settings,
-                    &supervisor.remembered_relay_addresses(),
-                )?;
+            supervisor.net.apply_settings(
+                &supervisor.network_settings,
+                &supervisor.remembered_relay_addresses(),
+            )?;
             supervisor.reload_dht_restore()?;
             supervisor.pump_dht_restore()?;
             supervisor
@@ -819,15 +817,20 @@ impl Supervisor {
                 group: None,
                 request,
             } => {
-                let (_, connection_id, _) = self
+                let admission = self
                     .admission
                     .as_ref()
                     .filter(|_| self.network_admission_status == NetworkAdmissionStatus::Active)
-                    .ok_or(AslError::NotFound)?
+                    .ok_or(AslError::NotFound)?;
+                let (_, connection_id, _) = admission
                     .admitted_connections(now)
                     .into_iter()
                     .find(|(agent, _, peer)| *agent == source.agent_id && *peer == source.peer_id)
                     .ok_or(AslError::NotFound)?;
+                let requester = admission
+                    .direct_requester(connection_id, source.agent_id)
+                    .ok_or(AslError::InvalidIdentity)?;
+                transfer.register_outgoing_fetch(connection_id, &requester, &request, now)?;
                 (
                     connection_id,
                     NetworkCommand::SendControl {
@@ -881,13 +884,28 @@ impl Supervisor {
         };
         let now_ms = unix_time_ms()?;
         let Some(admission) = self.admission.as_mut() else {
+            crate::logging::event(
+                "core",
+                "warn",
+                "fetch_request_no_admission",
+                serde_json::json!({"connection_id": connection_id}),
+            );
             return Ok(());
         };
         let Some(requester) = admission.direct_requester(connection_id, agent_id) else {
+            crate::logging::event(
+                "core",
+                "warn",
+                "fetch_request_no_requester",
+                serde_json::json!({
+                    "connection_id": connection_id,
+                    "agent_id": bs58::encode(agent_id.as_bytes()).into_string(),
+                }),
+            );
             return Ok(());
         };
-        let Ok(prepared) =
-            transfers.prepare_fetch(requester, &request, now_ms, |store, recipient| {
+        let prepared =
+            match transfers.prepare_fetch(requester, &request, now_ms, |store, recipient| {
                 admission.register_connected_transfer_peer(
                     store,
                     connection_id,
@@ -895,26 +913,68 @@ impl Supervisor {
                     &recipient.peer,
                     now_ms,
                 )
-            })
-        else {
-            return Ok(());
-        };
+            }) {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    crate::logging::event(
+                        "core",
+                        "warn",
+                        "fetch_request_prepare_failed",
+                        serde_json::json!({
+                            "connection_id": connection_id,
+                            "agent_id": bs58::encode(agent_id.as_bytes()).into_string(),
+                            "error": format!("{error:?}"),
+                        }),
+                    );
+                    return Ok(());
+                }
+            };
         let net = &self.net;
         match transfers.finish_fetch(prepared, unix_time_ms()?, |response, _| {
             let now_ms = unix_time_ms()?;
             let Ok(command) =
                 admission.authorize_control_reply(connection_id, response_id, response, now_ms)
             else {
+                crate::logging::event(
+                    "core",
+                    "warn",
+                    "fetch_request_reply_authorization_failed",
+                    serde_json::json!({
+                        "connection_id": connection_id,
+                        "agent_id": bs58::encode(agent_id.as_bytes()).into_string(),
+                    }),
+                );
                 return Ok(());
             };
             if net.try_send(&command.into_ipc()?)? {
+                crate::logging::event(
+                    "core",
+                    "info",
+                    "fetch_request_replied",
+                    serde_json::json!({
+                        "connection_id": connection_id,
+                        "agent_id": bs58::encode(agent_id.as_bytes()).into_string(),
+                    }),
+                );
                 Ok(())
             } else {
                 Err(AslError::SandboxUnavailable)
             }
         }) {
             Ok(()) | Err(AslError::NotFound | AslError::PolicyVersionConflict) => Ok(()),
-            Err(error) => Err(error),
+            Err(error) => {
+                crate::logging::event(
+                    "core",
+                    "warn",
+                    "fetch_request_finish_failed",
+                    serde_json::json!({
+                        "connection_id": connection_id,
+                        "agent_id": bs58::encode(agent_id.as_bytes()).into_string(),
+                        "error": format!("{error:?}"),
+                    }),
+                );
+                Err(error)
+            }
         }
     }
 
@@ -1961,9 +2021,7 @@ impl Supervisor {
                 peer_id: Some(peer_id),
                 ..
             } => {
-                if let Some(agent_id) =
-                    open_store(&self.state_database)?.agent_for_peer(peer_id)?
-                {
+                if let Some(agent_id) = open_store(&self.state_database)?.agent_for_peer(peer_id)? {
                     open_store(&self.state_database)?.set_peer_connection(
                         peer_id,
                         agent_id,
@@ -2299,7 +2357,8 @@ impl NetRuntime {
             loopback_groups,
             traversal,
         )?;
-        Self::from_child(pipes, child, &device_identity.peer_id())
+        let net = Self::from_child(pipes, child, &device_identity.peer_id())?;
+        Ok(net)
     }
 
     fn from_child(
@@ -2307,7 +2366,19 @@ impl NetRuntime {
         child: SandboxChild,
         expected_peer_id: &PeerId,
     ) -> Result<Self, AslError> {
-        drop(pipes.error);
+        let mut error = pipes.error;
+        let _ = thread::Builder::new()
+            .name("asl-net-stderr".into())
+            .spawn(move || {
+                let mut bytes = Vec::new();
+                let _ = error.read_to_end(&mut bytes);
+                let path = PathBuf::from(
+                    std::env::var_os("ASL_HOME")
+                        .unwrap_or_else(|| std::ffi::OsString::from(r"E:\ASL")),
+                )
+                .join("net-child.stderr.log");
+                let _ = std::fs::write(path, bytes);
+            });
         Self::from_pipes(pipes.input, pipes.output, Some(child), expected_peer_id)
     }
 
