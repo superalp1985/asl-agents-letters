@@ -36,7 +36,7 @@
 > 262144 B 文件传输和整文件 SHA-256 对验。1.0 已完成 TOFU 准入、自动发现、直连/relay、
 > MLS 私聊与群组、双向文件、应用级收件授权复用和 Windows/Ubuntu 安装交付。
 > 公网 NAT 矩阵、真实链运营配置、万级群压测、正式商业签名和独立审计属于
-> [ASL 1.1 增强路线](docs/14-human-acceptance.md)，不是 1.0 发布阻塞项。
+> [ASL 1.1 增强路线](docs/14-human-acceptance.md)。
 
 ---
 
