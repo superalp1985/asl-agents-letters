@@ -1100,24 +1100,74 @@ impl Source {
             logical_group_id: group_route.map(|(logical, _)| logical),
             source_room_id: group_route.map(|(_, source)| source),
         };
+        crate::logging::event(
+            "core",
+            "info",
+            "download_fetch_manifest_requested",
+            serde_json::json!({
+                "request_id": alloy_primitives::hex::encode(id.0),
+                "content_id": alloy_primitives::hex::encode(content.0),
+                "source_agent_id": alloy_primitives::hex::encode(self.identity.agent_id.0),
+                "source_peer_id": bs58::encode(self.identity.peer_id.as_bytes()).into_string(),
+            }),
+        );
         match send(WorkerRequest::Fetch {
             source: self.identity.clone(),
             group: group.cloned(),
             request,
         }) {
             Ok(WorkerReply::Connection(Some(connection))) => {
+                crate::logging::event(
+                    "core",
+                    "info",
+                    "download_fetch_manifest_sent",
+                    serde_json::json!({
+                        "request_id": alloy_primitives::hex::encode(id.0),
+                        "connection_id": connection,
+                    }),
+                );
                 self.fetch = Some(PendingFetch {
                     id,
                     connection,
                     deadline: now.saturating_add(FETCH_TIMEOUT_MS),
                 });
             }
-            Ok(WorkerReply::Connection(None)) => {}
+            Ok(WorkerReply::Connection(None)) => {
+                crate::logging::event(
+                    "core",
+                    "warn",
+                    "download_fetch_manifest_no_connection",
+                    serde_json::json!({
+                        "request_id": alloy_primitives::hex::encode(id.0),
+                        "source_peer_id": bs58::encode(self.identity.peer_id.as_bytes()).into_string(),
+                    }),
+                );
+            }
             Ok(WorkerReply::Blob(_)) => return Err(AslError::InvalidMessage),
             Err(AslError::NotFound | AslError::InvalidIdentity | AslError::ExpiredMessage) => {
+                crate::logging::event(
+                    "core",
+                    "warn",
+                    "download_fetch_manifest_route_missing",
+                    serde_json::json!({
+                        "request_id": alloy_primitives::hex::encode(id.0),
+                        "source_peer_id": bs58::encode(self.identity.peer_id.as_bytes()).into_string(),
+                    }),
+                );
                 self.next_fetch = now.saturating_add(NO_CONNECTION_POLL_MS);
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                crate::logging::event(
+                    "core",
+                    "warn",
+                    "download_fetch_manifest_send_failed",
+                    serde_json::json!({
+                        "request_id": alloy_primitives::hex::encode(id.0),
+                        "error": format!("{error:?}"),
+                    }),
+                );
+                return Err(error);
+            }
         }
         Ok(())
     }

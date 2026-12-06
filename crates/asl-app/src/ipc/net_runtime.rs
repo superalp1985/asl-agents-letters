@@ -1217,7 +1217,14 @@ impl NetworkBridge {
                 )
                 .map_err(|_| AslError::SandboxUnavailable)?;
             }
-            TransportEvent::InboundRejected => {}
+            TransportEvent::InboundRejected { error } => {
+                crate::logging::event(
+                    "net",
+                    "warn",
+                    "inbound_rejected",
+                    serde_json::json!({ "error": error }),
+                );
+            }
             TransportEvent::Connected { connection } => {
                 let connection_id = fresh_handle(&self.connections)?;
                 let peer_id = connection.peer_id().clone();

@@ -148,11 +148,34 @@ impl IncomingFetchTracker {
         group: Option<(Hash32, u64)>,
         now_ms: u64,
     ) -> Result<(), AslError> {
+        self.register_until(
+            connection_id,
+            requester,
+            request_id,
+            request,
+            group,
+            now_ms,
+            request_deadline(requester, now_ms),
+        )
+    }
+
+    pub(super) fn register_until(
+        &mut self,
+        connection_id: [u8; 16],
+        requester: &DirectRequester,
+        request_id: [u8; 16],
+        request: &FetchRequest,
+        group: Option<(Hash32, u64)>,
+        now_ms: u64,
+        expires_at_ms: u64,
+    ) -> Result<(), AslError> {
         self.expire(now_ms);
-        let expires_at_ms = request_deadline(requester, now_ms);
-        if expires_at_ms <= now_ms || self.pending.contains_key(&request_id) {
-            return Err(AslError::PolicyDenied);
-        }
+        self.pending.remove(&request_id);
+        let expires_at_ms = if expires_at_ms <= now_ms {
+            now_ms.saturating_add(FETCH_TIMEOUT_MS)
+        } else {
+            expires_at_ms
+        };
         if self.pending.len() >= MAX_PENDING_FETCHES {
             return Err(AslError::QuotaExceeded);
         }
@@ -226,10 +249,7 @@ impl IncomingFetchTracker {
     ) -> Option<PendingManifest> {
         self.expire(now_ms);
         let pending = self.take(connection_id, requester.agent, &requester.peer, request_id)?;
-        let expires_at_ms = grant
-            .expires_at_ms
-            .min(requester.session_expires_at_ms)
-            .min(now_ms.saturating_add(LEASE_TTL_MS));
+        let expires_at_ms = grant.expires_at_ms.min(now_ms.saturating_add(LEASE_TTL_MS));
         if grant.content_id != pending.request.content_id
             || expires_at_ms <= now_ms
             || grant.lease_id.0 == [0; 32]

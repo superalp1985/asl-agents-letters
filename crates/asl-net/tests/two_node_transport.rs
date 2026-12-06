@@ -265,7 +265,7 @@ async fn run_listener_child(
             Ok(TransportEvent::Disconnected { .. }) => {
                 continue;
             }
-            Ok(TransportEvent::InboundRejected) => continue,
+            Ok(TransportEvent::InboundRejected { .. }) => continue,
             Ok(TransportEvent::Listening(_, _)) => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -360,7 +360,7 @@ async fn next_connected(
             TransportEvent::ReachabilityChanged(_)
             | TransportEvent::RouteChanged(_)
             | TransportEvent::Listening(_, _)
-            | TransportEvent::InboundRejected
+            | TransportEvent::InboundRejected { .. }
             | TransportEvent::Disconnected { .. } => {}
             event => {
                 return Err(io::Error::new(
@@ -381,7 +381,7 @@ async fn next_dial_result(transport: &mut LocalTransport) -> io::Result<Transpor
             TransportEvent::ReachabilityChanged(_)
             | TransportEvent::RouteChanged(_)
             | TransportEvent::Listening(_, _)
-            | TransportEvent::InboundRejected
+            | TransportEvent::InboundRejected { .. }
             | TransportEvent::Disconnected { .. } => {}
             event => {
                 return Err(io::Error::new(

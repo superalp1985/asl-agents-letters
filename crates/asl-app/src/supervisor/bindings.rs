@@ -151,8 +151,7 @@ impl Supervisor {
                 .iter()
                 .find(|(_, _, peer_id)| *peer_id == provider.peer_id)
             {
-                if expected_agent.is_some_and(|expected| expected != *agent_id)
-                {
+                if expected_agent.is_some_and(|expected| expected != *agent_id) {
                     continue;
                 }
                 found |= store.record_contact_binding_candidate(
@@ -164,12 +163,7 @@ impl Supervisor {
                 continue;
             }
 
-            if !self.track_binding_peer(
-                &provider.peer_id,
-                code,
-                expected_agent,
-                expires_at_ms,
-            ) {
+            if !self.track_binding_peer(&provider.peer_id, code, expected_agent, expires_at_ms) {
                 continue;
             }
             if connecting.contains(&provider.peer_id) {

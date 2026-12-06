@@ -205,10 +205,7 @@ impl Supervisor {
             self.network_settings.loopback_groups,
             self.network_settings.traversal.transport_config()?,
         )?;
-        net.apply_settings(
-            &self.network_settings,
-            &self.remembered_relay_addresses(),
-        )?;
+        net.apply_settings(&self.network_settings, &self.remembered_relay_addresses())?;
         Ok(net)
     }
 
@@ -328,9 +325,7 @@ impl NetRuntime {
                 | crate::network_settings::NetworkAddressScopeV1::RelayOnly
         ) {
             for address in crate::relay_candidates::active_recommended_relays() {
-                if relay_addresses.len()
-                    >= usize::from(settings.traversal.max_relay_endpoints)
-                {
+                if relay_addresses.len() >= usize::from(settings.traversal.max_relay_endpoints) {
                     break;
                 }
                 let address = address.to_owned();

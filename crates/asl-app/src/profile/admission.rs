@@ -1796,9 +1796,8 @@ impl CoreAdmission {
     }
 
     pub(crate) fn admitted_connections(&self, now_ms: u64) -> Vec<(AgentId, [u8; 16], PeerId)> {
-        if !self.local_is_current(now_ms) {
-            return Vec::new();
-        }
+        // Admission is the connection's own lease. Directory freshness is
+        // checked before the handshake; it must not erase an active route.
         let mut admitted = self
             .peers
             .iter()

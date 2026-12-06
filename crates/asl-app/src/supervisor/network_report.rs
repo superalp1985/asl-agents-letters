@@ -28,8 +28,7 @@ pub(super) struct NetworkStatus {
     reserved_relay_addresses: HashMap<PeerId, String>,
     listeners: HashSet<String>,
     routes: HashMap<PeerId, RouteState>,
-    discovered_peers:
-        HashMap<(PeerId, TransportKind, SocketAddr), DiscoveryCandidateState>,
+    discovered_peers: HashMap<(PeerId, TransportKind, SocketAddr), DiscoveryCandidateState>,
     reachability: NetworkReachability,
     reachability_confidence: u8,
     public_entry: bool,
@@ -90,12 +89,9 @@ impl NetworkStatus {
                 relay_peer_id,
                 address,
             } => {
-                if let Ok(route) = asl_net::relay::parse_relay_route_bytes(address.clone())
-                {
-                    self.reserved_relay_addresses.insert(
-                        relay_peer_id.clone(),
-                        route.endpoint.address.to_string(),
-                    );
+                if let Ok(route) = asl_net::relay::parse_relay_route_bytes(address.clone()) {
+                    self.reserved_relay_addresses
+                        .insert(relay_peer_id.clone(), route.endpoint.address.to_string());
                 }
                 self.reserved_relays.insert(relay_peer_id.clone())
             }
@@ -217,8 +213,11 @@ impl NetworkStatus {
                 .then_with(|| left.transport.cmp(&right.transport))
                 .then_with(|| left.address.cmp(&right.address))
         });
-        let mut reserved_relay_addresses =
-            self.reserved_relay_addresses.values().cloned().collect::<Vec<_>>();
+        let mut reserved_relay_addresses = self
+            .reserved_relay_addresses
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
         reserved_relay_addresses.sort();
         let _ = self.store.report_network_snapshot(NetworkReport {
             runtime: self.runtime,
