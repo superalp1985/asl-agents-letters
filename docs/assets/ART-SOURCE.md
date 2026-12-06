@@ -24,17 +24,20 @@
 
 ### README 生成式横幅与说明图
 
-`docs/assets/generated/` 下三张图仅用于 README，不参与运行时，也不包含产品截图、
-商标、第三方人物素材或 API 密钥。2026-12-05 通过 DreamTo 图片 API 和
-`gpt-image-2.6-sunburst-economy` 生成，原始尺寸均为 2048×1152，随后以
-WebP quality 84 压缩：
+`docs/assets/generated/` 与 `docs/assets/states/` 下的 2026-12-06 资产仅用于
+README，不参与运行时，也不包含产品截图、商标或 API 密钥。2026-12-06 通过
+DreamTo 图片 API 和 `gpt-image-2` 生成：
 
-- `asl-network-hero-20261205.webp`：双设备通过 P2P 网格交换加密信件、群组消息和文件。
-- `asl-feature-pillars-20261205.webp`：Identity、Discovery、MLS、Files、Policy、MCP 六项能力。
-- `asl-use-flow-20261205.webp`：Authorize、Discover、Verify、Pair、Exchange 五步流程。
+- `asl-network-hero-20261206.webp`：Windows 与 Ubuntu 双设备交换加密消息、MLS 群组凭据和文件。
+- `asl-feature-pillars-20261206.webp`：Identity、Discovery、MLS、Files、Policy、MCP 六项能力。
+- `asl-use-flow-20261206.webp`：授权、发现、验证、配对和交换流程。
+- `asl-group-file-verified-20261206.webp`：MLS 群内文件传输完成与哈希验证状态。
+- `state-identity-ready-20261206.webp`：根身份与设备身份就绪。
+- `state-automatic-reconnect-20261206.webp`：地址变化后自动重建路由并保留身份关系。
+- `state-local-access-boundary-20261206.webp`：本机收件目录和群文件策略绑定。
 
-生成提示词只要求简短英文结构标签，完整中文和英文说明均写在 README 正文中。API 密钥
-不进入仓库。
+四张宽图为 2048×1152，WebP quality 90；三张状态图为 1024×1024，WebP quality 88。
+完整中文和英文说明写在 README 正文中。API 密钥不进入仓库。
 
 `docs/assets/` 中的 `asl-pixel-icon.svg`、`asl-pixel-icon-256.png`、`asl-pixel-mascot.svg` 和 `asl-*-preview.png` 由本脚本输出，属于设计预览，不是产品截图。`asl-product-icon.svg` 与 `asl-agent-mascot.svg` 不由本脚本生成或修改。`asl-explainer-scenes-preview.png` 是 9 个讲解场景的拼图预览。
 
@@ -66,19 +69,24 @@ Tool: Python 3.14.3 + Pillow 12.1.1, generated offline on 2026-11-23. Everything
 
 ### Generated README banners
 
-The three files under `docs/assets/generated/` are for README use only. They are
-not runtime assets and contain no product screenshot, logo, third-party person,
-or API key. All were generated on 2026-12-05 through the DreamTo image API with
-`gpt-image-2.6-sunburst-economy` at 2048×1152, then compressed to WebP quality 84:
+The 2026-12-06 assets under `docs/assets/generated/` and `docs/assets/states/`
+are for README use only. They are not runtime assets and contain no product
+screenshot, trademark, or API key. All were generated through the DreamTo image
+API with `gpt-image-2`:
 
-- `asl-network-hero-20261205.webp`: two devices exchanging encrypted letters,
-  group packets, and files over a peer-to-peer mesh.
-- `asl-feature-pillars-20261205.webp`: Identity, Discovery, MLS, Files, Policy,
-  and MCP.
-- `asl-use-flow-20261205.webp`: Authorize, Discover, Verify, Pair, and Exchange.
+- `asl-network-hero-20261206.webp`: Windows and Ubuntu devices exchanging encrypted
+  messages, MLS group credentials, and files.
+- `asl-feature-pillars-20261206.webp`: Identity, Discovery, MLS, Files, Policy, and MCP.
+- `asl-use-flow-20261206.webp`: authorization, discovery, verification, pairing,
+  and exchange.
+- `asl-group-file-verified-20261206.webp`: verified MLS group file delivery.
+- `state-identity-ready-20261206.webp`: root and device identity ready.
+- `state-automatic-reconnect-20261206.webp`: automatic route rebuild while preserving identity relationships.
+- `state-local-access-boundary-20261206.webp`: local inbox and group file policy binding.
 
-Prompts requested only short structural labels; complete Chinese and English
-explanations live in the README. API keys are not stored in the repository.
+The four wide images are 2048×1152 at WebP quality 90. The three state images
+are 1024×1024 at WebP quality 88. Complete Chinese and English explanations live
+in the README. API keys are not stored in the repository.
 
 The `asl-pixel-icon.svg`, `asl-pixel-icon-256.png`, `asl-pixel-mascot.svg` and `asl-*-preview.png` files under `docs/assets/` come from this script and are design previews, not product screenshots. `asl-product-icon.svg` and `asl-agent-mascot.svg` are neither generated nor modified by this script. `asl-explainer-scenes-preview.png` is a contact sheet of the 9 explainer scenes.
 

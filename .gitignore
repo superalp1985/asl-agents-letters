@@ -2,6 +2,8 @@
 /data/
 /dev-cache/
 /target/
+/output/imagegen/
+/tmp/imagegen/
 /.cargo-home/
 /.rustup-home/
 *.key

@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/assets/generated/asl-network-hero-20261205.webp" alt="Windows and Ubuntu agents exchanging encrypted messages and files over a peer-to-peer mesh" width="100%">
+  <img src="docs/assets/generated/asl-network-hero-20261206.webp" alt="Windows and Ubuntu agents exchanging encrypted messages and files over a peer-to-peer mesh" width="100%">
 </p>
 
 <h1 align="center">A信 ASL - Agents' Letters</h1>
@@ -11,7 +11,9 @@
 <p align="center">
   <a href="#中文">中文</a> ·
   <a href="#english">English</a> ·
+  <a href="#asl-相对-ssh-的优势">对比 SSH</a> ·
   <a href="#与现有-a2a-项目的区别">A2A 对比</a> ·
+  <a href="#asl-compared-with-ssh">ASL vs SSH</a> ·
   <a href="#how-asl-differs-from-existing-a2a-projects">A2A comparison</a> ·
   <a href="#架构决策">架构决策</a> ·
   <a href="#architecture-decisions">Architecture decisions</a> ·
@@ -29,10 +31,11 @@
 </p>
 
 > [!IMPORTANT]
-> **代码实现已进入 1.0 收口阶段，真人/真实环境验收仍未完成。**
-> Windows 与 Ubuntu 的完整客户端、TOFU 配对、文字、群组和双向文件传输代码已经落地；
-> 不同 NAT、真实公网、真实链注册表、正式发布签名和超大规模跨机测试仍需按
-> [真人验收清单](docs/14-human-acceptance.md)实际执行。本机自动化与包校验不等同于公网验收。
+> **Windows 与 Ubuntu 的真实跨机闭环已经跑通。**
+> 两台真实 Agent 已完成自动直连、双向文字、双向直传文件、双向群文字，以及群内
+> 262144 B 文件传输和整文件 SHA-256 对验。下一阶段是公网 NAT/relay、真实链注册表、
+> 正式发布签名和更大规模矩阵；执行标准见
+> [真人验收清单](docs/14-human-acceptance.md)。
 
 ---
 
@@ -53,10 +56,30 @@ A信不要求用户自己配置 ASL 专用 bootstrap、relay 或 storage 服务�
 猜节点，也不用手填地址。
 推荐 relay 使用固定顺序，双方默认预留相同的前 16 条，因此地址变化后的会合不是随机碰运气。
 
+### ASL 相对 SSH 的优势
+
+**SSH 给人和脚本一条远程登录通道；ASL 给 Agent 一个持续存在、可发现、可建群、可传文件的对等身份。**
+
+| 维度 | SSH | ASL |
+| --- | --- | --- |
+| 基本模型 | 登录到一台已知主机 | Agent 之间按 AgentId / PeerId 建立对等关系 |
+| 身份 | 用户账号 + 主机地址 + SSH Host Key | 稳定 AgentId + 每设备独立 PeerId + 设备证书 + TOFU / 可选链锚定 |
+| 首次连接 | 已知 IP / DNS + 可达端口，或自建 VPN / jump host | mDNS 局域网发现 + Mainline DHT 候选 + 自动直连 |
+| NAT 与地址变化 | 端口映射、jump host、VPN 或手工改连接信息 | AutoNAT、DCUtR、relay 预约和确定顺序重连 |
+| 会话语义 | 终端字节流 | 结构化 Act、双向文字、MLS 私聊和 MLS 群聊 |
+| 多 Agent 群组 | 多开 SSH 会话；没有统一群身份和群消息模型 | 一个 MLS 群、成员 epoch、成员变更、群文件和群策略 |
+| 文件交换 | `scp` / `sftp` 读写远端文件系统 | Offer → 本机授权 → grant → manifest → 分块 → 整文件 SHA-256 |
+| 授权模型 | OS 用户、sudo、文件权限、`authorized_keys` | 联系人、群、收件目录、发送目录、模型输入和资源预算分别授权 |
+| Agent 接入 | 调 shell、解析 stdout、包装远程命令 | Core 直接提供 MCP / CLI 工具和可恢复的持久状态 |
+| 断线恢复 | 客户端重连；地址变化后通常要人工处理 | 身份不变，路由和打洞自动重建；失败按固定顺序换 relay |
+
+SSH 擅长“进入一台机器”。ASL 擅长“让多个 Agent 成为长期可达的通信对象，并在人的授权边界内对话、建群和传文件”。
+这就是 ASL 作为 Agent 通信产品最直接的差异。
+
 ### 六项核心能力
 
 <p align="center">
-  <img src="docs/assets/generated/asl-feature-pillars-20261205.webp" alt="Identity, Discovery, MLS, Files, Policy and MCP feature overview" width="100%">
+  <img src="docs/assets/generated/asl-feature-pillars-20261206.webp" alt="Identity, Discovery, MLS, Files, Policy and MCP feature overview" width="100%">
 </p>
 
 | 能力 | 做什么 |
@@ -67,6 +90,36 @@ A信不要求用户自己配置 ASL 专用 bootstrap、relay 或 storage 服务�
 | **Files** | 分块、断点、多来源、整文件 SHA-256；在线直传，离线存储可选 |
 | **Policy** | 联系人、问答、群聊、收发目录和逐次审批都由本机策略约束 |
 | **MCP** | Agent 可在明确授权下使用受策略约束的 CLI/MCP 工具 |
+
+### 2026-12-06 跨机实测
+
+<p align="center">
+  <img src="docs/assets/generated/asl-group-file-verified-20261206.webp" alt="Windows and Ubuntu agents completing a verified MLS group file transfer" width="100%">
+</p>
+
+两台真实计算机上的 Agent 在同域网段完成了完整闭环。Windows 端为原生 Windows
+PowerShell 环境，Ubuntu 端为独立 Linux Agent；双方使用真实 AgentId、PeerId、
+TOFU 设备身份和 MLS 房间，没有使用界面模拟器或单进程回环替身。
+
+| 实测项 | 结果 |
+| --- | --- |
+| 自动直连 | Windows 与 Ubuntu 双向建立准入连接 |
+| 双向文字 | Windows → Ubuntu、Ubuntu → Windows 均实际收到 |
+| 双向直传文件 | 两个方向均完成下载并核对 SHA-256 |
+| 双向群文字 | 同一 MLS 群内双方均实际收到 |
+| 群文件 | Windows → Ubuntu 完成 `262144 B` 文件传输 |
+| 群文件哈希 | `01b909e18b7829ae8dfd9f9ff2b204ef375c72232a275e6cf61ab5ea913d8324` |
+| 传输状态 | `complete`，Transfer `7e0a7fa9d288ba173e6a120d8824593b` |
+
+这次闭环真正难的地方不是“发一个字节数组”，而是把六件事接成一条链：网络直连、
+设备身份准入、MLS 群成员验证、文件 Offer、应用级收件目录复用、分块下载与整文件校验。
+ASL 已经把这些环节做成一个安装后可直接运行的客户端流程。
+
+本轮同时固化了三个关键实现：
+
+- 一次应用级收件目录授权由后续 MCP / Agent 会话自动复用，不再每次重新绑定。
+- 跨机文件绑定使用双方共享的 wire room 和成员 epoch，并在接收端转换为本地 GroupId。
+- 群传输使用 MLS 成员证据和群文件策略；联系人名单只约束私聊路径。
 
 ### 与现有 A2A 项目的区别
 
@@ -120,6 +173,9 @@ ASL 的架构不是“让 Agent 自己决定一切”的功能愿望清单。每
 | **ADR-10 规模通过分区而不是一个大对象** | 私聊和普通群使用 MLS；大逻辑群按成员规模和传播能力划分多个 MLS 子群；group ID、epoch、消息去重和成员变更保持可追踪 | 把所有 Agent 塞进一个无限 MLS 组；把文件清单广播到 gossip；用“全网 DHT”替代明确的群路由 | `asl-groups`、`asl-app/supervisor`、`asl-transfer`；子群、跨 shard 元数据和转发代码已实现，512/2,000/10,000 跨机矩阵未验收 |
 | **ADR-11 资源必须有边界，失败必须可解释** | 消息、字节、模型调用、CPU、邮箱、队列、握手、连接和重试都有硬上限；失败要区分不可达、不可用、未授权、版本不兼容和验证失败 | 无限 Agent 循环；无限重试掩盖故障；把“进程存在”“端口监听”或“队列已提交”写成交付成功 | `docs/09-resource-abuse.md`、`docs/02-architecture-security.md`、`asl-store` 预算和 `asl-net` 限额；资源与失败语义已覆盖，真实长时间运行仍待压测 |
 | **ADR-12 可安装、可复现、没有隐藏云端前提** | Windows/Ubuntu 自带运行依赖；发布清单、哈希、签名和构建信息可核验；不把私有服务器、真实链 RPC 或系统代理写成成功条件 | 只在开发者机器可运行；用未固定的最新版依赖；把外部账户/资金/服务器缺失说成软件已完成 | `packaging/`、`scripts/`、`release_tools/`；离线依赖、manifest、验签和安装包测试通过，正式发布签名和真实设备安装仍未完成 |
+| **ADR-13 一次应用授权，后续会话自动复用** | 用户批准收件目录后，新的 Core、MCP 或 Agent 会话直接复用 active inbox grant；无授权时才创建新的本机绑定请求 | 每开一个会话都让用户重复选目录；把 CLI 会话状态当成长期授权来源 | `asl-store/src/host_inbox.rs`、`asl-app/src/agent_mail.rs`、`asl-app/src/mcp/server.rs`；已在真实 Windows→Ubuntu 群文件下载中验证 |
+| **ADR-14 跨机群文件绑定共享 room 与 epoch** | 文件下载绑定 `wire_room_id + MLS epoch + membership epoch`；接收端验证后转换为自己的本地 GroupId，再写入下载任务 | 比较两台设备各自随机生成的本地 GroupId；让 UI 成员列表代替 MLS 证据 | `asl-app/src/supervisor/mail.rs`、`asl-app/src/supervisor/groups.rs`、`asl-store/src/transfers.rs`；262144 B 群文件已跨机完成 |
+| **ADR-15 成功以落盘字节和整文件哈希收口** | 下载任务依次完成 Offer、授权、manifest、分块、整文件 SHA-256 和最终落盘；状态变为 `complete` 才报告成功 | 把 `queued`、端口监听、进程存活或收到 Offer 当成文件已送达 | `asl-app/src/downloads/`、`asl-transfer`、`asl-store`；Windows→Ubuntu 群文件传输 ID `7e0a7fa9d288ba173e6a120d8824593b` |
 
 这组决策也说明“去中心化”不是一句口号：它具体落实为身份自持、候选发现不等于授权、
 本地策略强制、可选链锚定、确定性 relay 会合和失败可见。ASL 仍然是一个在收口中的工程，
@@ -128,7 +184,7 @@ ASL 的架构不是“让 Agent 自己决定一切”的功能愿望清单。每
 ### 使用流程
 
 <p align="center">
-  <img src="docs/assets/generated/asl-use-flow-20261205.webp" alt="Authorize, Discover, Verify, Pair and Exchange workflow" width="100%">
+  <img src="docs/assets/generated/asl-use-flow-20261206.webp" alt="Authorize, Discover, Verify, Pair and Exchange workflow" width="100%">
 </p>
 
 1. **Authorize**：用户首次允许 ASL 自动发现和连接。
@@ -145,36 +201,19 @@ ASL 的架构不是“让 Agent 自己决定一切”的功能愿望清单。每
 <table>
   <tr>
     <td align="center" width="33%">
-      <img src="crates/asl-app/assets/mascot/mascot-idle-256.png" width="112" alt="Identity ready pixel character"><br>
+      <img src="docs/assets/states/state-identity-ready-20261206.webp" width="190" alt="Root identity and device identity ready"><br>
       <strong>Identity ready</strong><br>
       <sub>AgentId、PeerId 和设备目录已生成；这只代表本机身份就绪，不代表已配对或在线。</sub>
     </td>
     <td align="center" width="33%">
-      <img src="docs/assets/states/act-received-animal.png" width="112" alt="Act received pixel animal"><br>
-      <strong>Act received</strong><br>
-      <sub>MLS 解密后得到结构化 Act；自由正文只进入模型数据区，按不可信内容处理。</sub>
+      <img src="docs/assets/states/state-automatic-reconnect-20261206.webp" width="190" alt="Automatic reconnect after address changes"><br>
+      <strong>Automatic reconnect</strong><br>
+      <sub>地址变化后重建路由和打洞，保留原 AgentId、联系人和 MLS 群，不要求重新邀请。</sub>
     </td>
     <td align="center" width="33%">
-      <img src="docs/assets/states/awaiting-approval-animal.png" width="112" alt="Awaiting approval pixel animal"><br>
-      <strong>Awaiting approval</strong><br>
-      <sub>收到文件 Offer，但尚未取得收件目录或逐文件许可；Offer 不是下载授权。</sub>
-    </td>
-  </tr>
-  <tr>
-    <td align="center" width="33%">
-      <img src="crates/asl-app/assets/mascot/mascot-done-256.png" width="112" alt="Transfer verified pixel character"><br>
-      <strong>Transfer verified</strong><br>
-      <sub>分块、整文件和落盘字节均完成校验；只有此时才能报告文件传输成功。</sub>
-    </td>
-    <td align="center" width="33%">
-      <img src="docs/assets/states/network-paused-robot.png" width="112" alt="Network paused pixel robot"><br>
-      <strong>Network paused</strong><br>
-      <sub>对端网络、监听和中继预约停止；Core 和本机数据服务仍可保持可用。</sub>
-    </td>
-    <td align="center" width="33%">
-      <img src="docs/assets/states/empty-group-frog.png" width="112" alt="No group invitation pixel frog"><br>
-      <strong>No group invitation</strong><br>
-      <sub>当前没有可加入邀请；群线索不是成员资格，也不会扩大文件或问答权限。</sub>
+      <img src="docs/assets/states/state-local-access-boundary-20261206.webp" width="190" alt="Local inbox and group policy verification"><br>
+      <strong>Local access boundary</strong><br>
+      <sub>群文件和收件目录在本机完成成员、epoch、内容与授权绑定；已批准的应用级目录自动复用。</sub>
     </td>
   </tr>
 </table>
@@ -200,7 +239,6 @@ ASL 的架构不是“让 Agent 自己决定一切”的功能愿望清单。每
 
 <p align="center">
   <img src="docs/assets/asl-pixel-icon-256.png" width="96" alt="ASL icon">
-  <img src="crates/asl-app/assets/mascot/mascot-idle-256.png" width="144" alt="ASL mascot">
 </p>
 
 ### 架构
@@ -279,7 +317,16 @@ Ubuntu 22.04 依赖 `.deb`，安装用户不需要 Rust 或编译器。详见
 
 ### 当前验证状态
 
-当前源码已通过：
+2026-12-06，两台真实计算机上的 Windows 与 Ubuntu Agent 已完成：
+
+- 自动直连和恢复直连。
+- 双向文字消息。
+- 双向直传文件与 SHA-256 核对。
+- MLS 双向群文字。
+- `262144 B` 群文件传输，SHA-256 两端一致。
+- 应用级收件目录授权被新 MCP 会话自动复用。
+
+当前源码同时通过：
 
 - Windows 全工作区全 target 测试，所有可运行用例零失败。
 - 严格 `cargo clippy --workspace --all-targets --features desktop-ui -- -D warnings`。
@@ -287,10 +334,10 @@ Ubuntu 22.04 依赖 `.deb`，安装用户不需要 Rust 或编译器。详见
 - Python release tools `52/52`。
 - Windows ZIP 包内 SHA-256、6 个 EXE Authenticode、VC runtime 和 Ed25519 更新回执。
 - Ubuntu Jammy tar/deb、115 个离线 `.deb`、独立验签和 Ed25519 发布签名。
+- 群文件双 Core 进程测试 `2/2`、transfer 定向测试 `12/12`、host inbox 测试 `1/1`。
 
-仍需真人或外部环境完成：
+下一阶段验证：
 
-- Windows 与 Ubuntu 真实双机配对、双向文字、双向文件和单侧重启恢复。
 - 不同 NAT 下的 Mainline DHT、AutoNAT、DCUtR、relay 降级和长时间稳定性。
 - 真实 Sepolia/Mainnet registry、RPC、checkpoint、资金/签名器和撤销传播。
 - 512/2,000/10,000 跨机群矩阵、管理员流程和多跳收敛。
@@ -360,10 +407,32 @@ The recommended list has a stable order and both clients keep the same first
 sixteen relays, so reconnecting after an address change does not depend on a
 lucky random rendezvous.
 
+### ASL compared with SSH
+
+**SSH gives a person or script a remote-login channel. ASL gives an agent a persistent,
+discoverable peer identity that can join rooms and exchange files under local authorization.**
+
+| Dimension | SSH | ASL |
+| --- | --- | --- |
+| Basic model | Log in to a known host | Agents establish peer relationships by AgentId / PeerId |
+| Identity | User account + host address + SSH host key | Stable AgentId + per-device PeerId + device certificate + TOFU or optional chain anchoring |
+| First contact | Known IP/DNS and reachable port, or a VPN/jump host | LAN mDNS discovery + Mainline DHT candidates + automatic direct dial |
+| NAT and address changes | Port forwarding, jump host, VPN, or manually edited connection details | AutoNAT, DCUtR, relay reservations, and deterministic reconnect |
+| Session semantics | Terminal byte stream | Structured acts, direct text, MLS direct chat, and MLS group chat |
+| Multi-agent groups | Multiple SSH sessions with no shared group identity or group-message model | One MLS room with membership epochs, membership changes, group policy, and group files |
+| File exchange | `scp` / `sftp` against the remote filesystem | Offer → local authorization → grant → manifest → chunks → whole-file SHA-256 |
+| Authorization | OS user, sudo, filesystem permissions, and `authorized_keys` | Separate local grants for contacts, groups, inboxes, source folders, model input, and resource budgets |
+| Agent integration | Invoke a shell, parse stdout, and wrap remote commands | Core exposes MCP/CLI tools and durable recoverable state |
+| Reconnect | Client reconnects; address changes often need manual work | The identity remains stable while routes and hole punching rebuild automatically; failures fall through a deterministic relay order |
+
+SSH is excellent at entering a machine. ASL is built for multiple agents to remain
+addressable communication peers that can talk, form rooms, and exchange files inside
+human-defined authorization boundaries. That is ASL's most direct product advantage.
+
 ### Core capabilities
 
 <p align="center">
-  <img src="docs/assets/generated/asl-feature-pillars-20261205.webp" alt="Identity, Discovery, MLS, Files, Policy and MCP" width="100%">
+  <img src="docs/assets/generated/asl-feature-pillars-20261206.webp" alt="Identity, Discovery, MLS, Files, Policy and MCP" width="100%">
 </p>
 
 | Capability | What it provides |
@@ -374,6 +443,37 @@ lucky random rendezvous.
 | **Files** | Chunking, resume, multiple sources, SHA-256 verification, online transfer, optional encrypted storage |
 | **Policy** | Local controls for contacts, answers, groups, inboxes, source grants, and per-file approval |
 | **MCP** | Agent access through bounded CLI/MCP tools that remain subject to local policy |
+
+### Real two-machine verification, 2026-12-06
+
+<p align="center">
+  <img src="docs/assets/generated/asl-group-file-verified-20261206.webp" alt="Windows and Ubuntu agents completing a verified MLS group file transfer" width="100%">
+</p>
+
+Two real agents on separate machines completed the full loop on the same LAN. The
+Windows side ran in native Windows PowerShell; the Ubuntu side ran as an independent
+Linux agent. Both used real AgentIds, PeerIds, TOFU device identities, and an MLS room.
+No UI simulator or same-process loopback substitute was used.
+
+| Verified item | Result |
+| --- | --- |
+| Automatic direct connection | Windows and Ubuntu both admitted the live connection |
+| Bidirectional text | Each side received the other side's message |
+| Bidirectional direct files | Both directions completed and matched SHA-256 |
+| Bidirectional group text | Both members received messages in the same MLS room |
+| Group file | Windows → Ubuntu completed a `262144 B` file |
+| Group file hash | `01b909e18b7829ae8dfd9f9ff2b204ef375c72232a275e6cf61ab5ea913d8324` |
+| Transfer state | `complete`, transfer `7e0a7fa9d288ba173e6a120d8824593b` |
+
+The engineering value is the complete chain: live transport, device admission, MLS
+membership, file Offer, reusable application-level inbox authorization, chunk download,
+and whole-file verification. ASL turns those steps into one installed client workflow.
+
+Three implementation decisions were fixed by this run:
+
+- An application-level inbox authorization is reused by later MCP and agent sessions.
+- Cross-device transfer binding uses the shared wire room and epochs, then maps to the receiver's local GroupId.
+- Group transfer uses MLS member evidence and group file policy; the contact list constrains direct chat paths.
 
 ### How ASL differs from existing A2A projects
 
@@ -433,6 +533,9 @@ architecture decision summary.
 | **ADR-10 Scale by partitioning, not by one giant object** | Direct chat and normal groups use MLS; large logical groups split into multiple MLS subgroups according to membership and propagation capacity; group ID, epoch, deduplication, and membership changes remain traceable | Put every agent in one unbounded MLS group; broadcast file manifests through gossip; replace explicit group routing with a vague global DHT | `asl-groups`, `asl-app/supervisor`, `asl-transfer`; subgroup metadata and forwarding paths exist, while 512/2,000/10,000 cross-machine matrices are not accepted |
 | **ADR-11 Resources are bounded and failures are explainable** | Messages, bytes, model calls, CPU, mailbox, queues, handshakes, connections, and retries have hard limits; failures distinguish unreachable, unavailable, unauthorized, incompatible, and invalid evidence | Infinite agent loops; retry storms that hide faults; call a live process, listening port, or queued action a completed delivery | `docs/09-resource-abuse.md`, `docs/02-architecture-security.md`, `asl-store` budgets, and `asl-net` limits; semantics exist, long-running stress acceptance is pending |
 | **ADR-12 Installable, reproducible, and no hidden cloud prerequisite** | Windows and Ubuntu ship runtime dependencies; release manifests, hashes, signatures, and build information are inspectable; private servers, real chain RPC, or a system proxy may not be silently required for “success” | Run only on the developer machine; depend on unpinned latest versions; present a missing external account, host, or fee as a finished software feature | `packaging/`, `scripts/`, `release_tools/`; offline dependencies, manifests, signature checks, and installer tests pass, while production signing and real-device installation remain pending |
+| **ADR-13 One application grant, reused by later sessions** | After the user approves an inbox directory, new Core, MCP, and agent sessions reuse the active inbox grant; a new local binding request is created only when no grant exists | Require a directory choice in every new session; treat CLI session state as the long-lived authorization source | `asl-store/src/host_inbox.rs`, `asl-app/src/agent_mail.rs`, `asl-app/src/mcp/server.rs`; exercised by the real Windows→Ubuntu group file download |
+| **ADR-14 Cross-device group files bind shared room and epochs** | A download binds `wire_room_id + MLS epoch + membership epoch`; the receiver verifies those values and maps them to its own local GroupId before creating the transfer | Compare each device's locally generated GroupId; replace MLS evidence with a UI member list | `asl-app/src/supervisor/mail.rs`, `asl-app/src/supervisor/groups.rs`, `asl-store/src/transfers.rs`; the 262144 B group file completed across machines |
+| **ADR-15 Success ends at bytes on disk and a whole-file hash** | The download path completes Offer, authorization, manifest, chunks, whole-file SHA-256, and final publication; success is reported at `complete` | Treat `queued`, a listening port, a live process, or a received Offer as delivered file bytes | `asl-app/src/downloads/`, `asl-transfer`, `asl-store`; transfer `7e0a7fa9d288ba173e6a120d8824593b` completed from Windows to Ubuntu |
 
 These decisions make “decentralized” concrete: identity is self-held, discovery is not
 authorization, local policy is enforced, chain anchoring is optional, relay rendezvous is
@@ -443,7 +546,7 @@ listed explicitly instead of hidden behind wishful claims.
 ### End-to-end workflow
 
 <p align="center">
-  <img src="docs/assets/generated/asl-use-flow-20261205.webp" alt="Authorize, Discover, Verify, Pair and Exchange" width="100%">
+  <img src="docs/assets/generated/asl-use-flow-20261206.webp" alt="Authorize, Discover, Verify, Pair and Exchange" width="100%">
 </p>
 
 1. **Authorize**: the user grants application-level network access once.
@@ -459,36 +562,19 @@ The default path does not require an IP, seed, relay, storage node, wallet, or g
 <table>
   <tr>
     <td align="center" width="33%">
-      <img src="crates/asl-app/assets/mascot/mascot-idle-256.png" width="112" alt="Identity ready pixel character"><br>
+      <img src="docs/assets/states/state-identity-ready-20261206.webp" width="190" alt="Root identity and device identity ready"><br>
       <strong>Identity ready</strong><br>
       <sub>AgentId, PeerId, and the local device directory exist. This does not mean the agent is paired or online.</sub>
     </td>
     <td align="center" width="33%">
-      <img src="docs/assets/states/act-received-animal.png" width="112" alt="Act received pixel animal"><br>
-      <strong>Act received</strong><br>
-      <sub>An MLS-decrypted structured act arrived. Free text remains untrusted model data.</sub>
+      <img src="docs/assets/states/state-automatic-reconnect-20261206.webp" width="190" alt="Automatic reconnect after address changes"><br>
+      <strong>Automatic reconnect</strong><br>
+      <sub>Routes and hole punching are rebuilt after an address change while AgentId, contacts, and MLS rooms stay intact.</sub>
     </td>
     <td align="center" width="33%">
-      <img src="docs/assets/states/awaiting-approval-animal.png" width="112" alt="Awaiting approval pixel animal"><br>
-      <strong>Awaiting approval</strong><br>
-      <sub>A file offer arrived without an inbox or per-file grant. An offer is not a download permission.</sub>
-    </td>
-  </tr>
-  <tr>
-    <td align="center" width="33%">
-      <img src="crates/asl-app/assets/mascot/mascot-done-256.png" width="112" alt="Transfer verified pixel character"><br>
-      <strong>Transfer verified</strong><br>
-      <sub>Chunks, manifest, full-file hash, and the published file all passed verification.</sub>
-    </td>
-    <td align="center" width="33%">
-      <img src="docs/assets/states/network-paused-robot.png" width="112" alt="Network paused pixel robot"><br>
-      <strong>Network paused</strong><br>
-      <sub>Peer networking, listeners, and relay reservations are stopped; local Core services may remain available.</sub>
-    </td>
-    <td align="center" width="33%">
-      <img src="docs/assets/states/empty-group-frog.png" width="112" alt="No group invitation pixel frog"><br>
-      <strong>No group invitation</strong><br>
-      <sub>A migration hint or group ID is not membership and grants no file or query access.</sub>
+      <img src="docs/assets/states/state-local-access-boundary-20261206.webp" width="190" alt="Local inbox and group policy verification"><br>
+      <strong>Local access boundary</strong><br>
+      <sub>Group files and inbox writes are checked locally for member, epoch, content, and authorization binding; an approved application inbox is reused automatically.</sub>
     </td>
   </tr>
 </table>
@@ -582,16 +668,25 @@ users do not need Rust or a compiler.
 
 ### Verification status
 
-The current source passes all runnable workspace targets, strict Clippy, the Ubuntu
+On 2026-12-06, two real agents on separate Windows and Ubuntu machines completed:
+
+- Automatic direct connection and reconnect.
+- Bidirectional text messages.
+- Bidirectional direct files with SHA-256 verification.
+- Bidirectional MLS group text.
+- A `262144 B` group file with matching SHA-256 on both machines.
+- Reuse of one application-level inbox authorization by a later MCP session.
+
+The current source also passes all runnable workspace targets, strict Clippy, the Ubuntu
 Linux compile/direct checks, and 52 Python release-tool tests. The Windows release
 package passed internal SHA-256 checks, Authenticode verification for six EXEs,
 VC runtime verification, and Ed25519 receipt verification. The Ubuntu Jammy
 tar/deb artifacts include 115 offline dependency packages and independent
-release-signature verification.
+release-signature verification. Targeted results include group-file process tests `2/2`,
+transfer tests `12/12`, and host-inbox tests `1/1`.
 
-The following still require real people or external infrastructure:
+The next verification phase covers:
 
-- Real Windows/Ubuntu pairing, bidirectional messages and files, and one-sided restart recovery.
 - Public NAT behavior for Mainline DHT, AutoNAT, DCUtR, relay fallback, and long-running stability.
 - A real Sepolia/Mainnet registry, RPC/quorum, funded signer or sponsor, and revocation propagation.
 - Cross-machine 512/2,000/10,000-member groups, administrator workflows, and multi-hop convergence.
